@@ -1,6 +1,9 @@
 """Extract the installed PC edition's Unicode subtitles and UI by numeric Louie ID."""
-import json, struct, sys
+import json, struct
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from xbox_data import read_wad
 
 root = Path(sys.argv[1]) / 'common/Louie/Text/English'
 def u(data, pos):
@@ -25,7 +28,7 @@ for file in sorted(root.glob('*/OverlayText.btx_28')):
         if strings.setdefault(key,text) != text:
             raise ValueError((file,key))
 assert 'автосохранения' in strings[9295]
-dfu = Path('assets/wad1.dfu').read_bytes()
+dfu = read_wad()
 result = {}
 for i in range(24,24+16*u(dfu,0),16):
     start = u(dfu,i+8)+32768

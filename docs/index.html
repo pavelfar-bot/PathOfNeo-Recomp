@@ -30,7 +30,15 @@
 <section><h2>Graphics and controls</h2>
 <p>DirectX 12 and Vulkan support up to 4K, AMD FSR 1 and a separate high-resolution text layer. DLSS Quality on DirectX 12 requires compatible RTX hardware and the optional NVIDIA library.</p>
 <p>Remap keyboard controls in the launcher. Button prompts follow your input device. Press F10 in game to adjust port settings.</p>
-<p>The launcher supports English and Russian. Russian game text can be imported from your own Akella PC copy.</p>
+</section><section><h2>Akella Russian text without extracting the ISO</h2>
+<p>Keep one USA Xbox ISO in <code>assets</code> next to <code>TheMatrixPON.exe</code>. If you already have your own <code>wad1.ru.dfu</code>, put it beside the ISO and select Russian as the game language in the launcher.
+<p>To create the file from your Russian Akella PC edition, <a href="https://github.com/pavelfar-bot/PathOfNeo-Recomp/releases/download/v0.9.1/PON-ISO-RU-Tools.zip">download the import tools</a> and extract <strong>only the tools ZIP</strong> beside <code>TheMatrixPON.exe</code>. The <code>localization</code> and <code>assets</code> folders should be side by side. With Python 3.12 and Arial Bold installed, open PowerShell in that folder and run the following commands. Replace the example path with your PC installation folder.
+</p><pre style="overflow:auto">
+py -3.12 -m pip install numpy Pillow
+py -3.12 -X utf8 localization/import_akella.py "D:\Games\The Matrix - Path of Neo"
+py -3.12 -X utf8 localization/build_ru.py
+</pre>
+<p>Select Russian as the game language in the launcher. The tools create <code>assets/wad1.ru.dfu</code> locally for menus and subtitles. The ISO and original voices stay unchanged.</p>
 <a href="https://github.com/pavelfar-bot/PathOfNeo-Recomp/blob/main/BUILD.md#russian-text">Import Russian text →</a>
 </section>
 <footer><span>Independent fan project</span><a href="https://github.com/pavelfar-bot/PathOfNeo-Recomp/issues/new">Report a bug</a><a href="https://github.com/pavelfar-bot/PathOfNeo-Recomp/blob/main/BUILD.md">Build</a></footer>

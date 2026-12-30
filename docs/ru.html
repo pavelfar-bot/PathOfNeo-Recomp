@@ -30,7 +30,15 @@
 <section><h2>Графика и управление</h2>
 <p>DirectX 12 и Vulkan поддерживают разрешение до 4K, AMD FSR 1 и отдельный слой для чёткого текста. Для DLSS Quality в DirectX 12 нужны совместимая RTX и отдельная библиотека NVIDIA.</p>
 <p>Клавиши можно переназначить в лаунчере. Значки меняются при переключении между геймпадом и клавиатурой. Нажмите F10 для настройки порта в игре.</p>
-<p>Лаунчер доступен на русском и английском языках. Перевод игры можно импортировать из своей ПК-версии «Акеллы».</p>
+</section><section><h2>Перевод «Акеллы» без распаковки ISO</h2>
+<p>Поместите один ISO-образ Xbox (USA) в папку <code>assets</code> рядом с <code>TheMatrixPON.exe</code>. Если у вас уже есть свой файл <code>wad1.ru.dfu</code>, положите его рядом с ISO и выберите русский язык игры в лаунчере.
+<p>Чтобы создать файл из своей русской ПК-версии «Акеллы», <a href="https://github.com/pavelfar-bot/PathOfNeo-Recomp/releases/download/v0.9.1/PON-ISO-RU-Tools.zip">скачайте инструменты импорта</a> и распакуйте <strong>только ZIP с инструментами</strong> рядом с <code>TheMatrixPON.exe</code>. Папки <code>localization</code> и <code>assets</code> должны оказаться рядом. Установите Python 3.12 и убедитесь, что в системе есть шрифт Arial Bold. Откройте PowerShell в папке с <code>TheMatrixPON.exe</code> и выполните команды ниже. Вместо примера укажите путь к установленной ПК-версии.
+</p><pre style="overflow:auto">
+py -3.12 -m pip install numpy Pillow
+py -3.12 -X utf8 localization/import_akella.py "D:\Games\The Matrix - Path of Neo"
+py -3.12 -X utf8 localization/build_ru.py
+</pre>
+<p>Выберите русский язык игры в лаунчере. Скрипты создадут <code>assets/wad1.ru.dfu</code> с переводом меню и субтитров. ISO и оригинальная озвучка останутся без изменений.</p>
 <a href="https://github.com/pavelfar-bot/PathOfNeo-Recomp/blob/main/BUILD.md#russian-text">Как импортировать перевод →</a>
 </section>
 <footer><span>Независимый фанатский проект</span><a href="https://github.com/pavelfar-bot/PathOfNeo-Recomp/issues/new">Сообщить об ошибке</a><a href="https://github.com/pavelfar-bot/PathOfNeo-Recomp/blob/main/BUILD.md">Сборка</a></footer>

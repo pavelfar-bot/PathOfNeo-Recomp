@@ -1,5 +1,8 @@
 """Build the optional Russian DFU alongside the original Xbox data. Run from project root."""
 from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from xbox_data import read_wad
 import argparse
 from struct import pack,unpack_from,pack_into
 from functools import lru_cache
@@ -8,7 +11,7 @@ import numpy as np
 from PIL import Image,ImageFont,ImageDraw
 
 base=Path('localization')
-data=bytearray(Path('assets/wad1.dfu').read_bytes())
+data=bytearray(read_wad())
 def u(i):return unpack_from('<I',data,i)[0]
 entries={u(i+8)+32768:i for i in range(24,24+16*u(0),16)}
 def replace(p,block):

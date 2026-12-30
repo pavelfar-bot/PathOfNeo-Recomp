@@ -23,6 +23,20 @@ assets/
   Path of Neo (USA).iso
 ```
 
+### Перевод «Акеллы» без распаковки ISO
+
+Поместите один ISO-образ Xbox (USA) в папку `assets` рядом с `TheMatrixPON.exe`. Если у вас уже есть свой файл `wad1.ru.dfu`, положите его рядом с ISO и выберите русский язык игры в лаунчере.
+
+Чтобы создать файл из своей русской ПК-версии «Акеллы», [скачайте инструменты импорта](https://github.com/pavelfar-bot/PathOfNeo-Recomp/releases/download/v0.9.1/PON-ISO-RU-Tools.zip) и распакуйте **только ZIP с инструментами** рядом с `TheMatrixPON.exe`. Папки `localization` и `assets` должны оказаться рядом. Установите Python 3.12 и убедитесь, что в системе есть шрифт Arial Bold. Откройте PowerShell в папке с `TheMatrixPON.exe` и выполните команды ниже. Вместо примера укажите путь к установленной ПК-версии.
+
+```powershell
+py -3.12 -m pip install numpy Pillow
+py -3.12 -X utf8 localization/import_akella.py "D:\Games\The Matrix - Path of Neo"
+py -3.12 -X utf8 localization/build_ru.py
+```
+
+Выберите русский язык игры в лаунчере. Скрипты создадут `assets/wad1.ru.dfu` с переводом меню и субтитров. ISO и оригинальная озвучка останутся без изменений.
+
 ## Возможности
 
 ![Настройки графики в лаунчере v0.9.1](docs/launcher-ru.png)

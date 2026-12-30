@@ -26,9 +26,9 @@ The host can be built with the [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS/
 
 ## Russian text
 
-Use your own Russian PC edition by Akella and extracted Xbox files. Run the scripts from the folder containing `assets` and `localization` with Python 3.12 and Arial Bold installed. Replace the example path with your installation.
+Use your own Russian PC edition by Akella and a single USA Xbox ISO in `assets`. No extraction is needed. An existing `assets/wad1.dfu` takes priority. Run the scripts from the folder containing `assets` and `localization` with Python 3.12 and Arial Bold installed. Replace the example path with your installation.
 
-Для импорта русского текста нужны ваша русская ПК-версия «Акеллы», распакованные файлы Xbox, Python 3.12 и Arial Bold. Откройте PowerShell в папке с `assets` и `localization`. Вместо примера укажите путь к своей ПК-версии.
+Для импорта русского текста нужны ваша русская ПК-версия «Акеллы», один ISO-образ Xbox (USA) в папке `assets`, Python 3.12 и Arial Bold. Распаковывать ISO не нужно. Если в папке уже есть `wad1.dfu`, скрипты используют его. Откройте PowerShell в папке с `assets` и `localization`. Вместо примера укажите путь к своей ПК-версии.
 
 ```powershell
 py -3.12 -m pip install numpy Pillow

@@ -23,6 +23,20 @@ assets/
   Path of Neo (USA).iso
 ```
 
+### Akella Russian text without extracting the ISO
+
+Keep one USA Xbox ISO in `assets` next to `TheMatrixPON.exe`. If you already have your own `wad1.ru.dfu`, put it beside the ISO and select Russian as the game language in the launcher.
+
+To create the file from your Russian Akella PC edition, [download the import tools](https://github.com/pavelfar-bot/PathOfNeo-Recomp/releases/download/v0.9.1/PON-ISO-RU-Tools.zip) and extract **only the tools ZIP** beside `TheMatrixPON.exe`. The `localization` and `assets` folders should be side by side. With Python 3.12 and Arial Bold installed, open PowerShell in that folder and run the following commands. Replace the example path with your PC installation folder.
+
+```powershell
+py -3.12 -m pip install numpy Pillow
+py -3.12 -X utf8 localization/import_akella.py "D:\Games\The Matrix - Path of Neo"
+py -3.12 -X utf8 localization/build_ru.py
+```
+
+Select Russian as the game language in the launcher. The tools create `assets/wad1.ru.dfu` locally for menus and subtitles. The ISO and original voices stay unchanged.
+
 ## What's included
 
 ![Graphics settings in the v0.9.1 launcher](docs/launcher-en.png)
