@@ -9,6 +9,8 @@ endif()
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(WIN32 AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
+    # Keep local build paths out of diagnostics in the host and bundled tools.
+    add_compile_options("-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.")
     # SDL's probe finds itoa, but the Windows import library exports _itoa.
     set(LIBC_HAS_ITOA OFF CACHE INTERNAL "Use SDL's portable integer conversion" FORCE)
 endif()
