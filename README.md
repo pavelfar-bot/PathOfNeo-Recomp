@@ -29,6 +29,8 @@ assets/
 
 ## What's included
 
+![Graphics settings in the v0.9.1 launcher](docs/launcher-en.png)
+
 - Switch between DirectX 12 and Vulkan, select up to 4K, adjust sharpness and use AMD FSR 1. DLSS Quality and geometry motion vectors are available on compatible RTX systems with DirectX 12 and the [optional NVIDIA DLL](BUILD.md#dlss).
 - Native-resolution text and button icons, widescreen combat HUD and fixes for lighting and SFD video playback.
 - Remappable keyboard and mouse controls with automatic gamepad prompts. **WASD** moves, **Space** confirms or jumps, **Esc** opens Start, **F10** opens port settings.
