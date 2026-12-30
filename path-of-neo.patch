@@ -1,0 +1,2233 @@
+diff --git a/runtime/app/app.h b/runtime/app/app.h
+index 0565e5b..61b97db 100644
+--- a/runtime/app/app.h
++++ b/runtime/app/app.h
+@@ -23,9 +23,14 @@ Renderer DefaultRenderer();  // Vulkan on Wine and Proton, Direct3D 12 where it
+ 
+ struct Settings {
+     std::string monitor;  // a Monitor::device, empty for the primary
+-    DisplayMode display_mode = DisplayMode::Borderless;
++    DisplayMode display_mode = DisplayMode::Fullscreen;
+     uint32_t width = 0, height = 0;  // 0 is the desktop mode
+     uint32_t render_percent = 100;   // of the output height
++    uint32_t render_height = 0;      // 0 uses render_percent
++    uint32_t fsr_quality = 0;
++    uint32_t temporal = 0; // 1 motion preview, 2 DLSS Quality
++    uint32_t sharpness = 50;
++    bool native_ui = true;
+     // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
+     uint32_t fps_cap = kGame.title_frame_rate ? kFpsCapRefresh : 60;
+     uint32_t colour_blind = 0;       // 0 off, 1 protanopia, 2 deuteranopia, 3 tritanopia
+@@ -45,7 +50,7 @@ struct Settings {
+ 
+ Settings& Get();
+ void Load();
+-void Save();
++bool Save();
+ void LogSettings();  // every setting, as the settings file has them
+ void LogSystem();    // the machine and the settings, at a run's start
+ void ApplyDisplay();  // any thread
+@@ -64,6 +69,8 @@ struct Monitor {
+ std::vector<Monitor> Monitors();               // the connected ones in number order, never empty
+ void* FindMonitor(const std::string& device);  // HMONITOR, the primary for empty or an unplugged one
+ float RenderScale(uint32_t guest_height);
++uint32_t RenderHeight(const Settings& s, uint32_t output);
++bool DlssBuilt();
+ // the output is 3:2 or wider: the console reports a widescreen TV and the frame is shown 16:9, else 4:3 as on a 4:3 TV
+ bool Widescreen();
+ // any thread: the shape the frame is shown at, GameInfo::frame_aspect, else the console's 16:9 or 4:3
+diff --git a/runtime/app/game_code.cpp b/runtime/app/game_code.cpp
+index abdd1b7..67a9825 100644
+--- a/runtime/app/game_code.cpp
++++ b/runtime/app/game_code.cpp
+@@ -191,7 +191,23 @@ bool Current(const Target& target) {
+     bool built_release = target.image->xbe != IMAGE_XBE || Sha1(target.xbe) == kImageSha1;
+     if (!f) return built_release && built > fs::last_write_time(ExeDir() / (target.image->exe + L".exe"), ec);
+     std::string line;
+-    return std::getline(f, line) && line == target.stamp;
++    if (!std::getline(f, line)) return false;
++    if (!line.starts_with("portable ")) return line == target.stamp;
++    // Copies and archive extraction may change timestamps. Identify a
++    // prelinked portable pair by its contents and the original XBE.
++    auto digest = [](const fs::path& path) -> std::string {
++        std::ifstream in(path, std::ios::binary | std::ios::ate);
++        auto size = in.tellg();
++        if (size <= 0 || size > 256*1024*1024) return {};
++        std::vector<uint8_t> bytes(static_cast<size_t>(size));
++        in.seekg(0);
++        if (!in.read(reinterpret_cast<char*>(bytes.data()), size)) return {};
++        return Sha1(bytes);
++    };
++    auto exe = digest(ExeDir() / (target.image->exe + L".exe"));
++    auto dll = digest(CodeDll(*target.image));
++    return built_release && !exe.empty() && !dll.empty() &&
++           line == "portable " + exe + " " + dll + " " + Sha1(target.xbe);
+ }
+ 
+ // an image's xbe from the game in assets: the extracted file, else the mounted disc image
+diff --git a/runtime/app/game_info.h b/runtime/app/game_info.h
+index 7123bc0..a37ffc1 100644
+--- a/runtime/app/game_info.h
++++ b/runtime/app/game_info.h
+@@ -45,6 +45,7 @@ struct GameInfo {
+     const wchar_t* hdd;      // hard disk folder beside the exe, null for "hdd"
+     // the refresh rate cap is the rate the title asks Direct3D for, its speed isn't proven above it
+     bool title_frame_rate;
++    bool (*launcher)() = nullptr;
+ };
+ extern const GameInfo kGame;
+ 
+diff --git a/runtime/app/main.cpp b/runtime/app/main.cpp
+index cdd6341..c372f42 100644
+--- a/runtime/app/main.cpp
++++ b/runtime/app/main.cpp
+@@ -318,6 +318,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+     std::filesystem::path capture = DroppedCapture();
+     logx::Init((app::ExeDir() / "logs").string(), log, relaunched || !capture.empty());
+     app::Load();
++    if (!relaunched && capture.empty() && app::kGame.launcher && !app::kGame.launcher()) return 0;
+     if (app::kGame.init) app::kGame.init();
+     if (relaunched && !logx::kVerbose) LOGR("Relaunched: %s", IMAGE_XBE);
+     else if (capture.empty()) app::LogSystem();
+diff --git a/runtime/app/panel.cpp b/runtime/app/panel.cpp
+index 3997bd7..3dbd883 100644
+--- a/runtime/app/panel.cpp
++++ b/runtime/app/panel.cpp
+@@ -49,7 +49,7 @@ constexpr uint32_t kAnisoValues[] = {0, 2, 4, 8, 16};
+ const char* const kAnisoNames[] = {"OFF", "2x", "4x", "8x", "16x"};
+ constexpr Renderer kRenderers[] = {Renderer::D3D12, Renderer::D3D11, Renderer::Vulkan};
+ const char* const kRendererNames[] = {"DIRECTX 12", "DIRECTX 11", "VULKAN"};
+-constexpr uint32_t kFpsCaps[] = {30, 60, 75, 90, 120, 144, 165, 240, 360, kFpsCapRefresh, 0};
++constexpr uint32_t kFpsCaps[] = {30, 40, 45, 60, 75, 90, 120, 144, 165, 240, 360, kFpsCapRefresh, 0};
+ // in DisplayMode order
+ const char* const kDisplayModeNames[] = {"FULLSCREEN", "BORDERLESS", "WINDOWED"};
+ const char* const kColourBlindNames[] = {"OFF", "PROTANOPIA", "DEUTERANOPIA", "TRITANOPIA"};
+@@ -62,6 +62,9 @@ const char* const kAudioOutputNames[] = {"AUTOMATIC", "MONO", "STEREO", "SURROUN
+ constexpr int kRenderMin = 20;
+ constexpr int kRenderMax = 200;
+ constexpr int kRenderStep = 5;
++constexpr uint32_t kHeights[] = {0, 720, 1080, 1440, 2160};
++const char* const kPresets[] = {"CUSTOM SCALE", "720p", "1080p", "1440p", "2160p (4K)"};
++const char* const kFsr[] = {"OFF", "ULTRA QUALITY", "QUALITY", "BALANCED", "PERFORMANCE"};
+ 
+ enum class RowId {
+     Heading,
+@@ -69,6 +72,9 @@ enum class RowId {
+     DisplayMode,
+     Resolution,
+     RenderResolution,
++    RenderPreset,
++    Fsr,
++    Temporal,
+     Vsync,
+     HdrOutput,
+     MaxFps,
+@@ -76,6 +82,8 @@ enum class RowId {
+     Renderer,
+     Msaa,
+     Aniso,
++    Sharpness,
++    NativeUI,
+     PauseOnFocusLoss,
+     AudioOutput,
+     TextureReplacement,
+@@ -93,15 +101,20 @@ constexpr Row kRows[] = {
+     {RowId::Monitor, "MONITOR"},
+     {RowId::DisplayMode, "DISPLAY MODE"},
+     {RowId::Resolution, "RESOLUTION"},
+-    {RowId::RenderResolution, "RENDER RESOLUTION"},
+     {RowId::Vsync, "VERTICAL SYNC"},
+     {RowId::HdrOutput, "HDR OUTPUT"},
+     {RowId::MaxFps, "MAX FRAME RATE"},
+     {RowId::ColourBlind, "COLOUR BLIND MODE"},
+     {RowId::Heading, "GRAPHICS"},
+     {RowId::Renderer, "RENDERER"},
++    {RowId::Fsr, "AMD FSR 1 (EASU)"},
++    {RowId::Temporal, "MOTION / DLSS (BETA)"},
++    {RowId::RenderPreset, "RENDER PRESET"},
++    {RowId::RenderResolution, "RENDER SCALE"},
+     {RowId::Msaa, "MSAA"},
+     {RowId::Aniso, "ANISOTROPIC FILTERING"},
++    {RowId::Sharpness, "IMAGE SHARPNESS"},
++    {RowId::NativeUI, "NATIVE UI / TEXT"},
+     {RowId::Heading, "GENERAL"},
+     {RowId::PauseOnFocusLoss, "PAUSE ON FOCUS LOSS"},
+     {RowId::AudioOutput, "AUDIO MODE"},
+@@ -237,6 +250,7 @@ bool* ToggleFlag(Settings& s, RowId id) {
+         case RowId::Vsync: return &s.vsync;
+         case RowId::HdrOutput: return &s.hdr_output;
+         case RowId::PauseOnFocusLoss: return &s.pause_on_focus_loss;
++        case RowId::NativeUI: return &s.native_ui;
+         case RowId::TextureReplacement: return &s.custom_textures;
+         case RowId::TextureDumping: return &s.dump_textures;
+         default: return nullptr;
+@@ -266,6 +280,12 @@ void StepRenderer(Settings& s, int step) {
+         i = Wrap(i, step, int(std::size(kRenderers)));
+     } while (!Offered(kRenderers[i]));
+     s.renderer = kRenderers[i];
++    if (s.renderer != Renderer::D3D12) s.temporal = 0;
++}
++
++bool StartupFsr() {
++    static const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
++    return wine && kGame.launcher;
+ }
+ 
+ void Step(RowId id, int step, Settings& s) {
+@@ -274,6 +294,17 @@ void Step(RowId id, int step, Settings& s) {
+         return;
+     }
+     switch (id) {
++        case RowId::Fsr:
++            if (!StartupFsr()) s.fsr_quality = uint32_t(Wrap(int(s.fsr_quality), step, 5));
++            break;
++        case RowId::Temporal:
++            if (DlssBuilt()) {
++                constexpr uint32_t modes[]{0,2,1}; // Off, Quality, vector debug
++                s.temporal = modes[Wrap(int((3 - s.temporal) % 3), step, 3)];
++            } else s.temporal = s.temporal ? 0 : 1;
++            if (s.temporal) s.fsr_quality = 0;
++            break;
++        case RowId::RenderPreset: StepTable(kHeights, s.render_height, step); break;
+         case RowId::RenderResolution:
+             s.render_percent = uint32_t(StepRange(int(s.render_percent), kRenderMin, kRenderMax, kRenderStep, step));
+             break;
+@@ -281,6 +312,7 @@ void Step(RowId id, int step, Settings& s) {
+         case RowId::MaxFps: StepTable(kFpsCaps, s.fps_cap, step); break;
+         case RowId::Msaa: StepTable(kMsaaValues, s.msaa, step); break;
+         case RowId::Aniso: StepTable(kAnisoValues, s.aniso, step); break;
++        case RowId::Sharpness: s.sharpness = uint32_t(std::clamp(int(s.sharpness)+step*5,0,100)); break;
+         case RowId::Renderer: StepRenderer(s, step); break;
+         case RowId::AudioOutput:
+             StepTable(kAudioOutputs, s.audio_output, step);
+@@ -299,7 +331,9 @@ std::string FpsCapText(uint32_t cap) {
+ 
+ std::string RenderText(const Settings& s) {
+     Mode out = ShownMode(CurrentDisplay());
+-    Mode render{out.width * s.render_percent / 100, out.height * s.render_percent / 100};
++    uint32_t h = RenderHeight(s, out.height);
++    Mode render{uint32_t(h * app::FrameAspect() + 0.5f), h};
++    if (s.render_height || ((s.fsr_quality || s.temporal == 2) && s.renderer != Renderer::D3D11)) return ModeText(render);
+     return std::to_string(s.render_percent) + "% (" + ModeText(render) + ")";
+ }
+ 
+@@ -308,10 +342,21 @@ std::string Text(RowId id, Settings& s) {
+     if (bool* flag = ToggleFlag(s, id)) return *flag ? "ON" : "OFF";
+     switch (id) {
+         case RowId::RenderResolution: return RenderText(s);
++        case RowId::Fsr: return StartupFsr() ? "SET IN LAUNCHER" : s.renderer != Renderer::D3D11 ? kFsr[s.fsr_quality] : "DX12 / VULKAN";
++        case RowId::Temporal:
++            if (s.renderer != Renderer::D3D12) return "DX12 ONLY";
++            if (s.temporal == 1) return "SHOW VECTORS";
++            if (s.temporal == 2) return "DLSS QUALITY";
++            return DlssBuilt() ? "OFF" : "OFF (NO NGX)";
++        case RowId::RenderPreset:
++            if (s.temporal == 2 && s.renderer == Renderer::D3D12) return "AUTO (DLSS)";
++            if (s.fsr_quality && s.renderer != Renderer::D3D11) return "AUTO (FSR)";
++            return kPresets[NearestIndex(kHeights, s.render_height)];
+         case RowId::ColourBlind: return kColourBlindNames[std::min(s.colour_blind, 3u)];
+         case RowId::MaxFps: return FpsCapText(kFpsCaps[NearestIndex(kFpsCaps, s.fps_cap)]);
+         case RowId::Msaa: return kMsaaNames[NearestIndex(kMsaaValues, s.msaa)];
+         case RowId::Aniso: return kAnisoNames[NearestIndex(kAnisoValues, s.aniso)];
++        case RowId::Sharpness: return std::to_string(s.sharpness) + "%";
+         case RowId::Renderer: return kRendererNames[RendererIndex(s)];
+         case RowId::AudioOutput: return kAudioOutputNames[NearestIndex(kAudioOutputs, s.audio_output)];
+         case RowId::DumpFormat: return kDumpFormatNames[std::min(s.texture_dump_format, 1u)];
+@@ -370,6 +415,13 @@ void RestoreDefaults() {
+ 
+ // shown dimmed and left as it is
+ bool Greyed(RowId id) {
++    if (id == RowId::Sharpness) return Get().renderer == Renderer::D3D11;
++    if (id == RowId::NativeUI) return Get().renderer == Renderer::D3D11;
++    if (id == RowId::Temporal) return Get().renderer != Renderer::D3D12;
++    if (id == RowId::Fsr) return StartupFsr() || Get().renderer == Renderer::D3D11 || Get().temporal;
++    if (id == RowId::RenderResolution && Get().render_height) return true;
++    if (id == RowId::RenderResolution || id == RowId::RenderPreset)
++        return (Get().fsr_quality || Get().temporal == 2) && Get().renderer != Renderer::D3D11;
+     if (id == RowId::Renderer) return !RendererChoice();
+     if (id == RowId::HdrOutput) return !gpu::HdrOn();
+     return id == RowId::DumpFormat && !Get().dump_textures;
+@@ -551,7 +603,7 @@ void DrawPanel() {
+     constexpr ImGuiWindowFlags kFlags = ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
+                                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoTitleBar;
+     if (ImGui::Begin("##settings", nullptr, kFlags)) {
+-        DrawTitle("SETTINGS");
++        DrawTitle("RECOMP SETTINGS");
+         DrawTabs();
+         float footer = ImGui::GetFrameHeightWithSpacing() + em;
+         ImGui::BeginChild("##rows", ImVec2(0, -footer), ImGuiChildFlags_NavFlattened);
+diff --git a/runtime/app/settings.cpp b/runtime/app/settings.cpp
+index 577cd69..d11ae62 100644
+--- a/runtime/app/settings.cpp
++++ b/runtime/app/settings.cpp
+@@ -67,14 +67,24 @@ void Load() {
+         if (mode == kModes[i]) s.display_mode = DisplayMode(i);
+     s.width = t["width"].value_or(s.width);
+     s.height = t["height"].value_or(s.height);
+-    s.render_percent = t["render_percent"].value_or(s.render_percent);
++    s.render_percent = std::clamp(t["render_percent"].value_or(s.render_percent), 20u, 200u);
++    s.render_height = t["render_height"].value_or(0u);
++    if (s.render_height != 720 && s.render_height != 1080 && s.render_height != 1440 && s.render_height != 2160)
++        s.render_height = 0;
++    s.fsr_quality = std::min(t["fsr_quality"].value_or(0u), 4u);
++    s.sharpness = std::min(t["sharpness"].value_or(s.sharpness), 100u);
++    s.native_ui = t["native_ui"].value_or(s.native_ui);
++    s.renderer = ParseRenderer(t, s.renderer);
++    if (s.renderer == Renderer::D3D12 && DlssBuilt() && t["dlss_quality"].value_or(false)) {
++        s.temporal = 2;
++        s.fsr_quality = 0;
++    }
+     s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
+     s.colour_blind = std::min(t["colour_blind"].value_or(s.colour_blind), 3u);
+     s.vsync = t["vsync"].value_or(s.vsync);
+     s.hdr_output = t["hdr_output"].value_or(s.hdr_output);
+     s.msaa = std::min(t["msaa"].value_or(s.msaa), 8u);
+     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
+-    s.renderer = ParseRenderer(t, s.renderer);
+     s.custom_textures = t["custom_textures"].value_or(s.custom_textures);
+     s.dump_textures = t["dump_textures"].value_or(s.dump_textures);
+     s.texture_dump_format = std::min(t["texture_dump_format"].value_or(s.texture_dump_format), 1u);
+@@ -99,6 +109,11 @@ toml::table Table() {
+                   {"width", int64_t(s.width)},
+                   {"height", int64_t(s.height)},
+                   {"render_percent", int64_t(s.render_percent)},
++                  {"render_height", int64_t(s.render_height)},
++                  {"fsr_quality", int64_t(s.fsr_quality)},
++                  {"sharpness", int64_t(s.sharpness)},
++                  {"native_ui", s.native_ui},
++                  {"dlss_quality", s.temporal == 2},
+                   {"fps_cap", int64_t(s.fps_cap)},
+                   {"colour_blind", int64_t(s.colour_blind)},
+                   {"vsync", s.vsync},
+@@ -127,13 +142,13 @@ toml::table Table() {
+ }  // namespace
+ 
+ // written beside the real file and renamed over it, so a crash mid save keeps the old settings
+-void Save() {
++bool Save() {
+     std::filesystem::path tmp = File();
+     tmp += ".tmp";
+     std::ofstream f(tmp);
+     f << Table() << "\n";
+     f.close();
+-    if (f) MoveFileExW(tmp.c_str(), File().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
++    return f && MoveFileExW(tmp.c_str(), File().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+ }
+ 
+ void LogSettings() {
+@@ -243,8 +258,21 @@ float FrameAspect() {
+     return Widescreen() ? 16.0f / 9.0f : 4.0f / 3.0f;
+ }
+ 
++uint32_t RenderHeight(const Settings& s, uint32_t output) {
++    if (s.renderer == Renderer::D3D12 && s.temporal == 2) return (output * 2 + 1) / 3;
++    if (s.renderer != Renderer::D3D11 && s.fsr_quality) {
++        constexpr float ratios[] = {1, 1.3f, 1.5f, 1.7f, 2};
++        return uint32_t(output / ratios[std::min(s.fsr_quality, 4u)] + 0.5f);
++    }
++    return s.render_height ? s.render_height : output * s.render_percent / 100;
++}
++
+ float RenderScale(uint32_t guest_height) {
+-    float h = CachedOutput().height * (Get().render_percent / 100.0f);
++    auto output = CachedOutput();
++    // On a 16:10 Deck the widescreen viewport is 1280x720 within 1280x800.
++    if (Get().renderer == Renderer::Vulkan && Get().fsr_quality)
++        output.height = std::min(output.height, uint32_t(output.width / FrameAspect() + .5f));
++    float h = float(RenderHeight(Get(), output.height));
+     return guest_height ? std::max(h / guest_height, 0.1f) : 1.0f;
+ }
+ 
+diff --git a/runtime/audio/xaudio2.cpp b/runtime/audio/xaudio2.cpp
+index 9c49f64..9e69504 100644
+--- a/runtime/audio/xaudio2.cpp
++++ b/runtime/audio/xaudio2.cpp
+@@ -8,9 +8,13 @@
+ #include <windows.h>
+ #include <mmreg.h>
+ #include <xaudio2.h>
++#include <mmdeviceapi.h>
++#include <audioclient.h>
++#include <wrl/client.h>
+ 
+ #include <atomic>
+ #include <chrono>
++#include <cstdlib>
+ #include <future>
+ #include <optional>
+ #include <thread>
+@@ -168,10 +172,21 @@ std::optional<Output> Open() {
+     g_device.lost = false;
+     Output out;
+     WAVEFORMATEXTENSIBLE wf = MixFormat();
+-    bool ok = SUCCEEDED(XAudio2Create(&out.xa, 0, XAUDIO2_DEFAULT_PROCESSOR));
+-    ok = ok && SUCCEEDED(out.xa->RegisterForCallbacks(&g_device));
+-    ok = ok && SUCCEEDED(out.xa->CreateMasteringVoice(&out.master));
+-    ok = ok && SUCCEEDED(out.xa->CreateSourceVoice(&out.voice, &wf.Format));
++    auto check = [](const char* stage, HRESULT hr) {
++        if (FAILED(hr)) LOGR_FIRST(3, "audio: %s failed: 0x%08lX", stage, (unsigned long)hr);
++        return SUCCEEDED(hr);
++    };
++    bool ok = check("XAudio2Create", XAudio2Create(&out.xa, 0, XAUDIO2_DEFAULT_PROCESSOR));
++    ok = ok && check("callbacks", out.xa->RegisterForCallbacks(&g_device));
++    if (ok) {
++        HRESULT hr = out.xa->CreateMasteringVoice(&out.master);
++        if (hr == HRESULT_FROM_WIN32(ERROR_BUSY)) {
++            hr = out.xa->CreateMasteringVoice(&out.master, 0, 0, XAUDIO2_NO_VIRTUAL_AUDIO_CLIENT);
++            if (SUCCEEDED(hr)) LOGR("audio: opened default endpoint without virtual client");
++        }
++        ok = check("master", hr);
++    }
++    ok = ok && check("source", out.xa->CreateSourceVoice(&out.voice, &wf.Format));
+     if (!ok) {
+         Close(out);
+         return std::nullopt;
+@@ -180,6 +195,86 @@ std::optional<Output> Open() {
+     return out;
+ }
+ 
++// Keep the default Windows endpoint and the game's own mix when XAudio2
++// cannot create a mastering voice. Shared mode lets Windows resample it.
++struct SharedOutput {
++    Microsoft::WRL::ComPtr<IAudioClient> client;
++    Microsoft::WRL::ComPtr<IAudioRenderClient> sink;
++    UINT32 capacity = 0;
++
++    HRESULT OpenDevice() {
++        Microsoft::WRL::ComPtr<IMMDeviceEnumerator> devices;
++        Microsoft::WRL::ComPtr<IMMDevice> device;
++        HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
++                                      IID_PPV_ARGS(&devices));
++        if (FAILED(hr)) return hr;
++        hr = devices->GetDefaultAudioEndpoint(eRender, eConsole, &device);
++        if (FAILED(hr)) return hr;
++        hr = device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, nullptr, &client);
++        if (FAILED(hr)) return hr;
++        WAVEFORMATEX fmt{WAVE_FORMAT_IEEE_FLOAT, 2, kRate, kRate * 8, 8, 32, 0};
++        hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
++                                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
++                                400000, 0, &fmt, nullptr);
++        if (FAILED(hr)) return hr;
++        hr = client->GetBufferSize(&capacity);
++        if (FAILED(hr)) return hr;
++        if (capacity < kFrames) return E_FAIL;
++        hr = client->GetService(IID_PPV_ARGS(&sink));
++        if (FAILED(hr)) return hr;
++        g_surround = false;
++        g_mono = g_mode == kOutputMono;
++        return S_OK;
++    }
++
++    HRESULT Run(const std::function<void(float*, uint32_t)>& render) {
++        bool running = false;
++        for (;;) {
++            if (g_paused) {
++                if (running) {
++                    HRESULT hr = client->Stop();
++                    if (FAILED(hr)) return hr;
++                    running = false;
++                }
++                Sleep(10);
++                continue;
++            }
++            UINT32 queued = 0;
++            HRESULT hr = client->GetCurrentPadding(&queued);
++            if (FAILED(hr)) return hr;
++            if (queued > capacity) return E_FAIL;
++            g_queue_ms = queued * 1000 / kRate;
++            const UINT32 frames = (capacity - queued) / kFrames * kFrames;
++            if (frames) {
++                BYTE* data = nullptr;
++                hr = sink->GetBuffer(frames, &data);
++                if (FAILED(hr)) return hr;
++                auto* dst = reinterpret_cast<float*>(data);
++                const bool mono = g_mode == kOutputMono;
++                g_mono = mono;
++                for (UINT32 i = 0; i < frames; i += kFrames) {
++                    float block[kFrames * kChannels]{};
++                    render(block, kFrames);
++                    for (unsigned j = 0; j < kFrames; ++j) {
++                        auto pair = Downmix(block + j * kChannels, mono);
++                        *dst++ = pair.left;
++                        *dst++ = pair.right;
++                    }
++                }
++                hr = sink->ReleaseBuffer(frames, 0);
++                if (FAILED(hr)) return hr;
++            }
++            if (!running) {
++                hr = client->Start();
++                if (FAILED(hr)) return hr;
++                running = true;
++                LOGR("audio: WASAPI shared output started, %u Hz stereo", kRate);
++            }
++            Sleep(2);
++        }
++    }
++};
++
+ // with no device the mix still runs at its rate, so the title's sounds play out and end
+ void RenderUnheard(const std::function<void(float*, uint32_t)>& render) {
+     std::vector<float> buf(kFrames * kChannels);
+@@ -298,18 +393,27 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
+     std::thread([render, opened = std::move(opened)]() mutable {
+         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+-        std::optional<Output> out = Open();
+-        opened.set_value();
+-        if (!out) LOGE("audio: XAudio2 unavailable, no sound");
++        const char* setting = std::getenv("PON_WASAPI");
++        const bool sharedOnly = setting && setting[0] == '1' && !setting[1];
++        bool first = true;
+         for (;;) {
++            auto out = sharedOnly ? std::optional<Output>{} : Open();
++            SharedOutput shared;
++            HRESULT hr = out ? S_OK : shared.OpenDevice();
++            if (first) {
++                opened.set_value();
++                first = false;
++            }
+             if (out) {
+                 Pump(*out, render);
+                 Close(*out);
+                 LOGR("audio: output device lost, reopening");
+             } else {
++                if (SUCCEEDED(hr)) hr = shared.Run(render);
++                LOGR_FIRST(3, "audio: WASAPI unavailable (0x%08lX), retrying", (unsigned long)hr);
++                shared = {};
+                 RenderUnheard(render);
+             }
+-            out = Open();
+         }
+     }).detach();
+     known.wait();
+diff --git a/runtime/core/log.cpp b/runtime/core/log.cpp
+index 7e6507d..797e8a2 100644
+--- a/runtime/core/log.cpp
++++ b/runtime/core/log.cpp
+@@ -52,7 +52,8 @@ void Init(const std::string& dir, const std::string& prefix, bool append) {
+ const std::string& Path() { return g_path; }
+ 
+ void Write(Level lv, const char* fmt, ...) {
+-    if (!kVerbose && lv < Level::Error) return;
++    static const bool trace = std::getenv("PON_TRACE") != nullptr;
++    if (!kVerbose && !trace && lv < Level::Error) return;
+     char msg[4096];
+     va_list ap;
+     va_start(ap, fmt);
+diff --git a/runtime/gpu/backend_common.cpp b/runtime/gpu/backend_common.cpp
+index 05692bf..f62f19f 100644
+--- a/runtime/gpu/backend_common.cpp
++++ b/runtime/gpu/backend_common.cpp
+@@ -467,6 +467,13 @@ std::string ConsoleVertexHlsl(const State& s, const Assembled& a, const DrawShad
+ 
+ std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh) {
+     std::string src = ConsoleVertexHlsl(s, a, sh);
++    // The title reuses its vertex shader handle for both UI and skinned
++    // geometry. Match only the captured screen program and input layout.
++    if (sh.prog && (sh.vkey == 0x32E6583761EEC024ULL || sh.vkey == 0x32E65837A22DC024ULL)) {
++        auto pos = src.rfind("return o;");
++        if (pos != std::string::npos)
++            src.insert(pos, "o.pos = float4(i.v0.x*2-1, 1-i.v0.y*2, 0.5, 1); o.tc0 = float4(i.v9.xy,0,1); o.d0=i.v3; o.fogamt=1;\n");
++    }
+     return sh.variant ? g_shader_hooks->Vertex(std::move(src), sh.variant) : src;
+ }
+ 
+@@ -714,6 +721,115 @@ void FillQuadConstants(const Assembled& a, DrawConstants& c) {
+     c.quad[3] = most[1];
+ }
+ 
++// Xbox Louie combat materials. Cache the first mip's FNV-1a at upload time.
++// Never infer HUD membership from a glyph's position or a generic menu panel.
++HudMaterial CombatTexture(const TextureDesc& d, const uint8_t* pixels) {
++    if (d.cube || d.depth!=1 || d.width>128 || d.height>128 || d.width<32 || d.height<32 ||
++        (d.format!=12 && d.format!=15)) return HudMaterial::Other;
++    unsigned bytes=d.width*d.height/(d.format==12?2:1);
++    uint32_t hash=2166136261u;
++    for (unsigned i=0;i<bytes;++i) hash=(hash^pixels[i])*16777619u;
++    switch(hash) {
++    case 0x21c67befu: // HUD_WeaponSelect_arrowL
++    case 0xee1db915u: // HUD_WeaponSelect_arrowR
++    case 0x40da1a5fu: // HUD_WeaponSelect_hilite
++    case 0xbfa84378u: // HUD_WeaponSelect_switch
++    case 0x50d387ccu: // HUD_Wicon_D_eagle
++    case 0x5125e5afu: // HUD_Wicons_AssultRifle
++    case 0x9d35a17au: // HUD_Wicons_BB_staff
++    case 0xaf8e7522u: // HUD_Wicons_Blue_Probe
++    case 0xa5050ac2u: // HUD_Wicons_Broom
++    case 0x24d989e2u: // HUD_Wicons_DBLShotgun
++    case 0xe2b87de8u: // HUD_Wicons_DetPack
++    case 0x3d74cbcfu: // HUD_Wicons_FlagPole
++    case 0xdbfed9acu: // HUD_Wicons_FlashGrenade
++    case 0x8a7e29a2u: // HUD_Wicons_ForkedSword
++    case 0xf099d254u: // HUD_Wicons_FragGrenade
++    case 0x6e61f4e9u: // HUD_Wicons_Generic_Heal
++    case 0x3a291cffu: // HUD_Wicons_GrenadeLauncher
++    case 0x4db84334u: // HUD_Wicons_Hatchet
++    case 0xd4d06194u: // HUD_Wicons_Kama
++    case 0x54df57f0u: // HUD_Wicons_Katana
++    case 0x40695b01u: // HUD_Wicons_KatanaBW
++    case 0x171cefa1u: // HUD_Wicons_LightningGun
++    case 0xca55f02du: // HUD_Wicons_LongSword
++    case 0x1ed31036u: // HUD_Wicons_M16
++    case 0xa8ec79cau: // HUD_Wicons_Mace
++    case 0xca554e00u: // HUD_Wicons_Military_Pack
++    case 0x9c1c2e42u: // HUD_Wicons_Mop
++    case 0x1444fce8u: // HUD_Wicons_Ninjato
++    case 0xadfd9e8cu: // HUD_Wicons_One_handed_sword
++    case 0xa729d0eau: // HUD_Wicons_Pistol
++    case 0x7e5d6285u: // HUD_Wicons_Police_baton
++    case 0x1aa82c39u: // HUD_Wicons_Probe
++    case 0x4c850c62u: // HUD_Wicons_ProxyStaff
++    case 0xefefae6u: // HUD_Wicons_Red_hatchet
++    case 0x26ced4eau: // HUD_Wicons_Rocket_launcher
++    case 0x3b65207fu: // HUD_Wicons_Shotgun
++    case 0xf20f6ff5u: // HUD_Wicons_Shuriken
++    case 0xbb740391u: // HUD_Wicons_Spear
++    case 0x2bbd7493u: // HUD_Wicons_SteelGirder
++    case 0xbfc50a94u: // HUD_Wicons_SubMachineGun
++    case 0xa971348au: // HUD_Wicons_TeargasGrenade
++    case 0xd3fc8164u: // HUD_Wicons_Two_handed_staff
++    case 0x60b6b897u: // HUD_Wicons_Two_handed_sword
++    case 0x6e79f3ddu: // HUD_Wicons_WoodenSword
++    case 0x4be93a3fu: // HUD_Wicons_baton
++    case 0xc369e334u: // HUD_Wicons_candelabra
++    case 0xf7bd3731u: // HUD_Wicons_candelabra_PFire
++    case 0x6fc97b32u: // HUD_Wicons_dedinator
++    case 0x57bc5cddu: // HUD_Wicons_hand
++    case 0x4802c46fu: // HUD_Wicons_metal_pipe
++    case 0x1fc701edu: // HUD_Wicons_microphone
++    case 0x71a50917u: // HUD_Wicons_minigun
++    case 0xfdea7b19u: // HUD_Wicons_rock_throw
++    case 0x1407a34eu: // HUD_Wicons_woodenstake
++    case 0xb1c7df24u: // HUD_focus_glow
++    case 0x342ac3afu: // HUD_focus_icon
++    case 0xdc8bf7c3u: // HUD_focus_icon2
++    case 0x33873b87u: // HUD_focus_icon3
++    case 0x28c8e76u: // HUD_focus_icon4
++        return HudMaterial::Icon;
++    case 0xe50a9ca2u: // HUD_WeaponSelectA_bk
++    case 0x7d850179u: // HUD_WeaponSelectB_bk
++    case 0xa1e5fd90u: // HUD_Weapon_ammo
++    case 0xff1b9c2fu: // HUD_health_cross
++    case 0xfbbffa34u: // HUD_health_icon
++    case 0xe7bc7fdau: // bar_generic
++    case 0xfbeacbc5u: // bar_generic_bk
++    case 0x4931f9bdu: // focus_bar_advanced_mark
++    case 0xc7b5a543u: // focus_bar_basic_mark
++    case 0x90711b71u: // focus_bar_bk
++        return HudMaterial::Bar;
++    default: return HudMaterial::Other;
++    }
++}
++
++bool CombatHud::ammo(const Assembled& a, uint64_t frame) const {
++    // Ammo digits share the text atlas. Require a combat panel in THIS frame
++    // and the small counter slot immediately below the weapon.
++    if (seen!=frame+1) return false;
++    DrawConstants c{};
++    FillQuadConstants(a,c);
++    auto q=c.quad;
++    return q[0]>.02f && q[2]<.15f && q[1]>.15f && q[3]<.28f && q[2]>q[0];
++}
++
++int CombatHud::side(const Assembled& a, HudMaterial material, uint64_t frame) {
++    DrawConstants c{};
++    FillQuadConstants(a,c);
++    auto q=c.quad;
++    if (!(q[2]>q[0] && q[3]>q[1]) || q[2]-q[0]>.46f || q[3]-q[1]>.40f) return 0;
++    float x=(q[0]+q[2])*.5f, y=(q[1]+q[3])*.5f;
++    // Health fill and backing start at the left but extend past the centre.
++    if (y>.26f) return 0;
++    int anchor=x<.50f ? -1 : 0;
++    if (!anchor || material==HudMaterial::Other) return 0;
++    auto& last=seen;
++    if (material==HudMaterial::Bar) last=frame+1;
++    return last && last>=frame ? anchor : 0;
++}
++
+ // UnitTexcoords only changes stages that wrap
+ bool AnyStageWraps(const State& s) {
+     for (const auto& t : s.tss) {
+@@ -755,8 +871,9 @@ State SpriteStageZero(const State& s) {
+ // a guest rect scaled to the target and clamped to it
+ RECT ScaledRect(const TargetBase& t, int x0, int y0, int x1, int y1) {
+     float sc = float(t.w) / t.gw;
+-    return {std::clamp<LONG>(LONG(x0 * sc), 0, t.w), std::clamp<LONG>(LONG(y0 * sc), 0, t.h),
+-            std::clamp<LONG>(LONG(x1 * sc), 0, t.w), std::clamp<LONG>(LONG(y1 * sc), 0, t.h)};
++    float sy = float(t.h) / t.gh;
++    return {std::clamp<LONG>(LONG(x0 * sc), 0, t.w), std::clamp<LONG>(LONG(y0 * sy), 0, t.h),
++            std::clamp<LONG>(LONG(x1 * sc), 0, t.w), std::clamp<LONG>(LONG(y1 * sy), 0, t.h)};
+ }
+ 
+ GuestRect ReadGuestRect(uint32_t rects, uint32_t i) {
+@@ -848,17 +965,18 @@ float PixelOffset(const TargetBase& target, uint32_t guest_w, uint32_t guest_h)
+ }
+ 
+ // viewport covers the target, the guest viewport is in the shader; the scissor clips to it in w x h host pixels
+-RECT ViewportScissorRect(const State& s, uint32_t gw, float w, float h) {
++RECT ViewportScissorRect(const State& s, uint32_t gw, float w, float h, uint32_t gh) {
+     float sc = w / gw;
++    float sy = gh ? h / gh : sc;
+     LONG x0 = LONG(s.viewport.x * sc);
+-    LONG y0 = LONG(s.viewport.y * sc);
++    LONG y0 = LONG(s.viewport.y * sy);
+     LONG x1 = LONG((s.viewport.x + s.viewport.w) * sc);
+-    LONG y1 = LONG((s.viewport.y + s.viewport.h) * sc);
++    LONG y1 = LONG((s.viewport.y + s.viewport.h) * sy);
+     if (s.scissor_count) {
+         x0 = std::max(x0, LONG(s.scissors[0] * sc));
+-        y0 = std::max(y0, LONG(s.scissors[1] * sc));
++        y0 = std::max(y0, LONG(s.scissors[1] * sy));
+         x1 = std::min(x1, LONG(s.scissors[2] * sc));
+-        y1 = std::min(y1, LONG(s.scissors[3] * sc));
++        y1 = std::min(y1, LONG(s.scissors[3] * sy));
+     }
+     return {std::clamp<LONG>(x0, 0, LONG(w)), std::clamp<LONG>(y0, 0, LONG(h)), std::clamp<LONG>(x1, 0, LONG(w)),
+             std::clamp<LONG>(y1, 0, LONG(h))};
+diff --git a/runtime/gpu/backend_common.h b/runtime/gpu/backend_common.h
+index ba9ef4d..7f6218f 100644
+--- a/runtime/gpu/backend_common.h
++++ b/runtime/gpu/backend_common.h
+@@ -127,6 +127,7 @@ struct PsoKey {
+     uint32_t sprite;   // DrawShaders::sprite
+     uint32_t samples;  // of the bound targets
+     uint32_t unclipped;  // no clipping at the near and far planes, set by RenderHooks::Pipeline
++    uint32_t velocity;   // D3D12: second render target and previous vertex streams
+ };
+ 
+ // Blit's settings past the source and its rectangle
+@@ -138,6 +139,8 @@ struct BlitOptions {
+     DXGI_FORMAT rtv = kBgra;  // the target's format
+     bool over = false;        // premultiplied over the target, which keeps its alpha
+     const float* colour = nullptr;  // FrameColour's rows, then through BlitColourHlsl
++    bool easu = false;
++    float sharpen = 0;
+ };
+ 
+ // the last targets EnsureTarget and FindTarget marked used, so target_used_ is written once a frame each
+@@ -307,7 +310,7 @@ DrawnLevels<Target> FindDrawnLevels(Targets& targets, const TextureDesc& d, Targ
+     return out;
+ }
+ RECT ScaledRect(const TargetBase& t, int x0, int y0, int x1, int y1);
+-RECT ViewportScissorRect(const State& s, uint32_t gw, float w, float h);
++RECT ViewportScissorRect(const State& s, uint32_t gw, float w, float h, uint32_t gh = 0);
+ 
+ // shaders and pipeline keys
+ DrawShaders ClassifyShaders(const State& s, const Assembled& a, uint32_t count);
+@@ -327,6 +330,15 @@ void KeyRasterizer(const State& s, const Assembled& a, PsoKey& k);
+ PsoKey RedrawKey(PsoKey k, DXGI_FORMAT fmt);
+ bool UnitTexcoords(const Assembled& a);
+ void FillQuadConstants(const Assembled& a, DrawConstants& c);
++enum class HudMaterial { Other, Bar, Icon };
++HudMaterial CombatTexture(const TextureDesc& d, const uint8_t* pixels);
++struct CombatHud {
++    // The upgrade menu also draws focus and weapon icons. A bar on this
++    // side must be present before moving those shared assets.
++    uint64_t seen = 0;
++    bool ammo(const Assembled& a, uint64_t frame) const;
++    int side(const Assembled& a, HudMaterial material, uint64_t frame);
++};
+ bool AnyStageWraps(const State& s);
+ D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology(const Assembled& a);
+ bool SpriteOnStage3(const State& s, uint32_t prim);
+diff --git a/runtime/gpu/d3d12.cpp b/runtime/gpu/d3d12.cpp
+index b21a543..62a37aa 100644
+--- a/runtime/gpu/d3d12.cpp
++++ b/runtime/gpu/d3d12.cpp
+@@ -34,6 +34,7 @@
+ #include "core/log.h"
+ #include "gpu/backend.h"
+ #include "gpu/backend_common.h"
++#include "pon_presentation.h"
+ #include "gpu/capture.h"
+ #include "gpu/render_hooks.h"
+ #include "gpu/shader_builds.h"
+@@ -42,6 +43,19 @@
+ #include "gpu/texturedumper.h"
+ #include "gpu/vertex.h"
+ #include "kernel/kernel.h"
++#include "pon_motion.h"
++#include "pon_controls.h"
++#ifdef PON_NGX
++#include <nvsdk_ngx_helpers_d3d.h>
++#endif
++
++bool app::DlssBuilt() {
++#ifdef PON_NGX
++    return true;
++#else
++    return false;
++#endif
++}
+ 
+ using Microsoft::WRL::ComPtr;
+ 
+@@ -204,12 +218,14 @@ constexpr D3D12_BLEND kPassDest[] = {D3D12_BLEND_ZERO, D3D12_BLEND_INV_SRC_ALPHA
+                                      D3D12_BLEND_SRC_COLOR, D3D12_BLEND_ONE};
+ 
+ struct Tex {
++    HudMaterial combat = HudMaterial::Other;
+     ComPtr<ID3D12Resource> res;
+     TextureDesc d;
+     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+     uint32_t levels = 1;
+     uint64_t sig = 0;
+     uint64_t whole = 0;  // hash of every byte uploaded, the capture's stale check
++    const char* prompt = nullptr;
+     uint64_t frame = 0;
+     uint64_t palette = 0;  // hash of the colours a P8 texture was decoded with
+     uint8_t flags = 0;  // RenderHooks::Decoded's
+@@ -229,6 +245,8 @@ struct ShrinkOptions {
+ 
+ // a draw's four texture stages: BindStageTexturesAndTargets fills them, the constants, views and samplers read them
+ struct DrawTextures : StageInfo {
++    HudMaterial combat = HudMaterial::Other;
++    bool movie = false;
+     D3D12_SHADER_RESOURCE_VIEW_DESC sv[4];
+     ID3D12Resource* res[4];
+ };
+@@ -350,6 +368,45 @@ private:
+     Picture* EnsureStencilPicture(const Target& t);
+     Pic* ShownPicture(Target* t);
+     void ReleasePictures();
++    Pic* TemporalFrame(Pic* color);
++    struct Pose {
++        decltype(State::vsc) constants;
++        std::vector<uint8_t> streams;
++    };
++    struct GeometryMotion {
++        std::unordered_map<uint64_t, Pose> current, previous;
++        std::unordered_map<uint64_t, uint32_t> instances;
++        Pic* map = nullptr;
++        Pic* composite_depth = nullptr;
++        bool layered = false;
++        uint32_t bytes = 0, matched = 0, draws = 0;
++        float jitter_x = 0, jitter_y = 0;
++        bool dirty = false;
++    } geometry_;
++    bool capture_motion_ = false;
++    struct MovieFrame { uint64_t key=0, hash=0; };
++    MovieFrame movie_last_{}, movie_older_{}, movie_input_{};
++    bool movie_frame_ = false;
++    void SelectMovieFrame(const TextureDesc& tex, DrawTextures& stages);
++    bool VelocityShaders(const State&, const Assembled&, const DrawShaders&, const PixelKey&, PsoKey&);
++    void BindVelocity(const State&, const Assembled&, const DrawShaders&);
++    void AdvanceGeometry(bool valid);
++    void ResetTemporal();
++    struct Temporal {
++        Pic *now = nullptr, *old = nullptr, *tiles = nullptr, *flow = nullptr, *view = nullptr;
++        Target* depth = nullptr;
++        bool valid = false, had_depth = false;
++        uint32_t mode = 0, out_w = 0, out_h = 0;
++        float jitter_x = 0, jitter_y = 0;
++#ifdef PON_NGX
++        Pic output;
++        Pic* bias = nullptr;
++        std::chrono::steady_clock::time_point last{};
++        NVSDK_NGX_Parameter* params = nullptr;
++        NVSDK_NGX_Handle* handle = nullptr;
++        bool initialized = false, failed = false;
++#endif
++    } motion_;
+     bool DrawPass(const PassInfo& p, D3D12_CPU_DESCRIPTOR_HANDLE rtv, uint32_t w, uint32_t h, DXGI_FORMAT fmt,
+                   uint32_t samples = 1);
+     ID3D12PipelineState* EnsurePassPipeline(const PassInfo& p, DXGI_FORMAT rtv, uint32_t samples);
+@@ -379,6 +436,8 @@ private:
+         uint64_t written = 0;         // the newest level write it holds
+     };
+     std::unordered_map<uint32_t, TargetMips> target_mips_;
++    TargetMips light_cube_;
++    ID3D12Resource* BindLightCube(const TextureDesc& d, D3D12_SHADER_RESOURCE_VIEW_DESC& sv);
+     ID3D12Resource* BindTargetMips(const TextureDesc& d, Target& t, D3D12_SHADER_RESOURCE_VIEW_DESC& sv);
+     bool CreateTargetMips(TargetMips& m, const Target& t, uint32_t levels);
+     void ReleaseTargetMips(TargetMips& m);
+@@ -448,6 +507,11 @@ private:
+     bool EnsureOutTargets();
+     void DrawHdr10Frame(Pic* shown, D3D12_CPU_DESCRIPTOR_HANDLE bb);
+     void BlitFrame(Pic& shown);
++    Pic* ui_layer_ = nullptr;
++    CombatHud combat_hud_;
++    bool ui_drawn_ = false;
++    uint64_t ui_ps_ = 0, copy_ps_ = 0;
++    bool NativeUI(const State&, const DrawShaders&, const PixelKey&, PsoKey&, uint32_t);
+     void RenderUi();
+     void ReleaseOldTextures();
+     void ResetFrame();
+@@ -558,6 +622,7 @@ private:
+     std::vector<uint32_t> free_dsv_;
+     ComPtr<ID3D12RootSignature> root_;
+     ShaderBuilds shaders_;
++    std::unordered_map<uint64_t, uint64_t> velocity_vs_, velocity_ps_;
+     std::unordered_map<uint64_t, uint64_t> shader_src_;  // vertex and pixel program keys to source hash
+     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> psos_;
+     // async shaders: a draw whose pipeline is on the build threads is skipped until it is back
+@@ -579,6 +644,7 @@ private:
+     DrawBinds binds_;
+     std::unordered_map<uint64_t, Tex> textures_;  // by data address, a P8 texture's with its palette's above
+     std::unordered_map<uint64_t, Tex> pack_textures_;  // texture pack images by key, kept for the run
++    std::unordered_map<std::string, Tex> pc_prompts_;
+     std::unordered_map<uint64_t, ComPtr<ID3D12PipelineState>> blit_psos_;
+     RenderHooks* hooks_ = nullptr;
+     std::vector<std::unique_ptr<Pic>> pictures_;  // MakePicture's
+@@ -612,6 +678,10 @@ private:
+     uint32_t msaa_set_ = 0;  // the setting they came from
+     uint32_t guest_w_ = 640;
+     uint32_t guest_h_ = 480;
++    // The title composites a 720x480 scene into its 640x480 front buffer.
++    bool SceneSize(uint32_t w, uint32_t h) const {
++        return (w == guest_w_ && h == guest_h_) || (w == 720 && h == 480);
++    }
+     uint32_t bb_w_ = 0;
+     uint32_t bb_h_ = 0;
+     // HDR OUTPUT: the window's display, the back buffers asked for and had, the frame and panel drawn first
+@@ -624,6 +694,9 @@ private:
+     uint32_t out_w_ = 0;
+     uint32_t out_h_ = 0;
+     float scale_ = 1.0f;
++    float screen_aspect_ = 0;
++    uint32_t last_frame_w_ = 0, last_frame_h_ = 0;
++    bool last_easu_ = false;
+     // surfaces locked without a wait: copies in flight, the newest finished one goes to guest memory
+     struct Late {
+         ComPtr<ID3D12Resource> rb[kFrames];
+@@ -696,6 +769,7 @@ D3D12Backend::~D3D12Backend() {
+     DropBuilds();
+     if (ready_) {
+         Flush();
++        ResetTemporal();
+         std::lock_guard lock(app::UiLock());
+         ImGui_ImplDX12_Shutdown();
+     }
+@@ -849,6 +923,7 @@ uint32_t D3D12Backend::Samples(uint32_t want) {
+ 
+ void D3D12Backend::LoadSettings() {
+     scale_ = app::RenderScale(guest_h_);
++    screen_aspect_ = app::FrameAspect();
+     msaa_set_ = app::Get().msaa;
+     msaa_ = Samples(msaa_set_);
+     texturedumper::Update();
+@@ -964,6 +1039,7 @@ void D3D12Backend::ReleaseTarget(std::unordered_map<uint64_t, Target>::iterator
+     (it->second.depth ? free_dsv_ : free_rtv_).push_back(it->second.view);
+     CurrentFrame().garbage.push_back(it->second.res);
+     if (it->second.fb) CurrentFrame().garbage.push_back(it->second.fb);
++    if (motion_.depth == &it->second) motion_.depth = nullptr;
+     targets_.erase(it);
+ }
+ 
+@@ -975,6 +1051,8 @@ bool D3D12Backend::CreateTargetResource(Target& t, const Surface& s) {
+     if (hooks_) hooks_->MakeTarget(s, t.depth, t.gw, t.gh, sc, t.samples, t.fmt);
+     t.w = std::max(1u, uint32_t(std::lround(t.gw * sc)));
+     t.h = std::max(1u, uint32_t(std::lround(t.gh * sc)));
++    if (SceneSize(t.gw,t.gh) && screen_aspect_ > 0)
++        t.w = std::max(1u, uint32_t(std::lround(t.h * screen_aspect_)));
+     D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
+     D3D12_RESOURCE_DESC td = Texture2DDesc(DXGI_FORMAT_UNKNOWN, t.w, t.h);
+     td.SampleDesc.Count = t.samples;
+@@ -1306,7 +1384,7 @@ void D3D12Backend::Blit(ID3D12Resource* src, DXGI_FORMAT fmt, const float uvrect
+     uint32_t si = EnsureBlitSamplers();
+     Alloc cb = Upload(256, 256);
+     float c[20] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3],
+-                   o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f, float(o.taps), o.mul};
++                   o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f, float(o.taps), o.sharpen > 0 ? o.sharpen : o.mul};
+     if (o.colour) std::memcpy(c + 8, o.colour, 12 * sizeof(float));
+     std::memcpy(cb.cpu, c, sizeof(c));
+     DrawFullScreen(EnsureBlitPipeline(o, samples), cb.gpu, slot, si);
+@@ -1338,13 +1416,15 @@ D3D12_GRAPHICS_PIPELINE_STATE_DESC D3D12Backend::FullScreenPipelineDesc(ID3DBlob
+ }
+ 
+ ID3D12PipelineState* D3D12Backend::EnsureBlitPipeline(const BlitOptions& o, uint32_t samples) {
+-    uint64_t flags = uint64_t(o.over) | uint64_t(o.colour != nullptr) << 1;
++    uint64_t flags = uint64_t(o.over) | uint64_t(o.colour != nullptr) << 1 | uint64_t(o.easu) << 2;
++    if (o.sharpen > 0) flags |= 8;
+     auto& pso = blit_psos_[uint64_t(o.rtv) | flags << 32 | uint64_t(samples) << 40];
+     if (pso) return pso.Get();
+     uint64_t h;
+     const char* hlsl = o.colour ? BlitColourHlsl() : kBlitHlsl;
+     ID3DBlob* vs = Compile(hlsl, "vs", "vs_5_0", h);
+-    ID3DBlob* ps = Compile(hlsl, "psmain", "ps_5_0", h);
++    if (o.easu) LOGR("Path of Neo: AMD FSR 1 EASU pipeline");
++    ID3DBlob* ps = Compile(PresentationShader(o.colour != nullptr, o.easu, o.sharpen > 0), "psmain", "ps_5_0", h);
+     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = FullScreenPipelineDesc(vs, ps, o.rtv, samples);
+     if (o.over) {
+         auto& blend = d.BlendState.RenderTarget[0];
+@@ -1413,6 +1493,8 @@ void D3D12Backend::ReleasePicture(Picture* p) {
+ }
+ 
+ void D3D12Backend::ReleasePictures() {
++    ui_layer_ = nullptr;
++    ui_drawn_ = false;
+     stencil_ = nullptr;
+     while (!pictures_.empty()) ReleasePicture(pictures_.back().get());
+ }
+@@ -1702,6 +1784,14 @@ void D3D12Backend::FillPipelineDesc(const PsoKey& k, ID3DBlob* vs, ID3DBlob* ps,
+     FillDepthStencilDesc(k, d.DepthStencilState);
+     d.PrimitiveTopologyType = TopologyType(k.topo);
+     d.NumRenderTargets = k.has_rt ? 1 : 0;
++    if (k.velocity) {
++        d.NumRenderTargets = 2;
++        d.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
++        d.BlendState.IndependentBlendEnable = TRUE;
++        d.BlendState.RenderTarget[1] = b;
++        d.BlendState.RenderTarget[1].BlendEnable = FALSE;
++        d.BlendState.RenderTarget[1].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
++    }
+     d.RTVFormats[0] = k.has_rt ? DXGI_FORMAT(k.rtfmt) : DXGI_FORMAT_UNKNOWN;
+     d.DSVFormat = k.has_ds ? kDepthFormat : DXGI_FORMAT_UNKNOWN;
+     d.SampleDesc.Count = k.samples;
+@@ -1767,8 +1857,16 @@ ComPtr<ID3D12PipelineState> D3D12Backend::CreatePipeline(const PsoKey& k) {
+     ID3DBlob* vs = shaders_.Code(k.vs);
+     ID3DBlob* ps = shaders_.Code(k.ps);
+     if (!vs || !ps) return nullptr;
+-    D3D12_INPUT_ELEMENT_DESC el[16];
++    D3D12_INPUT_ELEMENT_DESC el[32];
+     uint32_t n = FillInputLayout(k, el);
++    if (k.velocity) {
++        for (uint32_t r=0; r<n; ++r) {
++            el[n+r] = el[r];
++            el[n+r].SemanticName = "PREVATTR";
++            el[n+r].InputSlot += 16;
++        }
++        n *= 2;
++    }
+     D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+     d.InputLayout = {el, n};
+     FillPipelineDesc(k, vs, ps, d);
+@@ -2030,6 +2128,8 @@ void FillTextureView(const Tex& tx, const TextureDesc& d, D3D12_SHADER_RESOURCE_
+     }
+ }
+ 
++#include "pon_prompts.inl"
++
+ // a texture in guest memory: made again when its layout changed, uploaded again when its bytes did
+ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
+                                                DrawTextures& stages) {
+@@ -2048,20 +2148,38 @@ ID3D12Resource* D3D12Backend::BindGuestTexture(const State& s, int stage, const
+         tx.palette = palette.hash;
+         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
+         auto perf_t = PerfClock::now();
+-        uint64_t sig = MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
++        // A movie update can change only a small patch between the samples.
++        const bool video = d.format==6 && d.width==512 && d.height==256 && d.levels==1 && !d.cube;
++        uint64_t sig = video ? HashTexture(d) : MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
+         g_perf.sig += PerfMs(perf_t);
+         if (sig != tx.sig || !same) {
+             PerfScope perf_up{g_perf.texup};
+             g_perf.texups++;
+             g_perf.texup_bytes += total;
+             tx.sig = sig;
+-            tx.whole = HashTexture(d);
++            tx.whole = video ? sig : HashTexture(d);
++            tx.combat = CombatTexture(d,p);
++            tx.prompt = d.width==32 && d.height==32 && d.format==15 && d.levels==4 && !d.cube
++                ? PromptLabel(p) : nullptr;
+             UploadTexture(tx, d, fi, p, colours, same);
+             tx.pack_gen = 0;
+         }
+     }
+     if (tx.pack_gen != texturedumper::Generation()) LatchPackKey(tx, d, fi, colours);
+     if (tx.pack_key) LatchPackImage(tx);
++    if(tx.prompt && !pon::controller.load()) {
++        auto [it,first]=pc_prompts_.try_emplace(tx.prompt);
++        if(first) {
++            texturedumper::Image image;
++            if(MakePrompt(tx.prompt,image)) CreatePackTexture(it->second,image);
++            LOGR("PC prompt: %s",tx.prompt);
++        }
++        if(it->second.res) {
++            FillTextureView(it->second,d,stages.sv[stage]);
++            return it->second.res.Get();
++        }
++    }
++    if (stage==0) stages.combat=tx.combat;
+     const Tex& drawn = tx.swap ? *tx.swap : tx;
+     FillTextureView(drawn, d, stages.sv[stage]);
+     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
+@@ -2122,6 +2240,56 @@ void D3D12Backend::ReleasePackTextures() {
+     pack_textures_.clear();
+ }
+ 
++// Path of Neo draws six contiguous RGB565 surfaces every frame. Their guest
++// memory is stale. Assemble the actual GPU results in Xbox cube face order.
++ID3D12Resource* D3D12Backend::BindLightCube(const TextureDesc& d, D3D12_SHADER_RESOURCE_VIEW_DESC& sv) {
++    Target* faces[6];
++    uint64_t newest = 0;
++    const uint32_t stride = FaceSize(d);
++    for (unsigned f = 0; f < 6; ++f) {
++        auto it = targets_.find(SizedTargetKey(d.data + f * stride, false, d.width, d.height));
++        if (it == targets_.end()) return nullptr;
++        Target& t = it->second;
++        if (!t.written || !t.res || t.samples != 1 || &t == draw_rt_ || t.w != t.h) return nullptr;
++        if (f && (t.w != faces[0]->w || t.fmt != faces[0]->fmt)) return nullptr;
++        faces[f] = &t;
++        newest = std::max(newest, t.written);
++    }
++    TargetMips& m = light_cube_;
++    const auto& first = *faces[0];
++    if (m.res && (m.w != first.w || m.fmt != first.fmt)) ReleaseTargetMips(m);
++    if (!m.res) {
++        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT};
++        auto td = Texture2DDesc(first.fmt, first.w, first.h);
++        td.DepthOrArraySize = 6;
++        m.state = D3D12_RESOURCE_STATE_COPY_DEST;
++        if (FAILED(dev_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &td, m.state, nullptr,
++                                                  IID_PPV_ARGS(&m.res)))) return nullptr;
++        m.w = first.w;
++        m.fmt = first.fmt;
++        LOGR("Path of Neo: using GPU light cube %ux%u", first.w, first.h);
++    }
++    if (m.written != newest) {
++        Transition(m.res.Get(), m.state, D3D12_RESOURCE_STATE_COPY_DEST);
++        for (unsigned f = 0; f < 6; ++f) {
++            Target& t = *faces[f];
++            const auto prior = t.state;
++            Transition(t.res.Get(), t.state, D3D12_RESOURCE_STATE_COPY_SOURCE);
++            D3D12_TEXTURE_COPY_LOCATION src{t.res.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
++            D3D12_TEXTURE_COPY_LOCATION dst{m.res.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
++            dst.SubresourceIndex = f;
++            cl_->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
++            Transition(t.res.Get(), t.state, prior);
++        }
++        m.written = newest;
++    }
++    Transition(m.res.Get(), m.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    sv.Format = m.fmt;
++    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
++    sv.TextureCube.MipLevels = 1;
++    return m.res.Get();
++}
++
+ ID3D12Resource* D3D12Backend::BindTexture(const State& s, int stage, DrawTextures& stages) {
+     TexInfo& info = stages.info[stage];
+     D3D12_SHADER_RESOURCE_VIEW_DESC& sv = stages.sv[stage];
+@@ -2139,6 +2307,16 @@ ID3D12Resource* D3D12Backend::BindTexture(const State& s, int stage, DrawTexture
+     const FormatInfo& fi = Format(d.format);
+     info.kind = TextureKind(d);
+     info.rect = d.linear;
++    // A previous level can have used the second decoder buffer as a GPU
++    // target. Both movie surfaces now belong to the CPU decoder.
++    if (stage==0 && stages.movie) return BindGuestTexture(s,stage,d,fi,stages);
++    if (d.cube && d.format == 5 && d.width == 64 && d.height == 64 && d.levels == 1) {
++        if (auto* cube = BindLightCube(d, sv)) {
++            stages.rt[stage] = true;
++            info.flags |= kTexTarget;
++            return cube;
++        }
++    }
+ 
+     // rendered by the GPU: sample the target itself; DXT data loaded over a target's memory is not it
+     uint64_t alt = 0;
+@@ -2276,9 +2454,29 @@ void D3D12Backend::BuildPipelineKey(const State& s, const Assembled& a, uint64_t
+ }
+ 
+ // a fresh copy of the draw's vertex constants, kept as the last upload
++// Path of Neo keeps the 4:3 camera even when the Xbox reports a wide TV.
++// c-96 is the viewport scale, c-95 its centre. Only the main perspective
++// views (including the letterboxed camera) use this pair and a W range.
++static void PonProjection(uint8_t* data, float aspect) {
++    if (aspect < 4.f/3.f) return;
++    float v[8];
++    std::memcpy(v, data, sizeof(v));
++    if (v[0]!=360 || (v[1]!=-240 && v[1]!=-180) || v[3]<=1 ||
++        v[4]!=360 || v[5]!=240) return;
++    v[0] *= (4.f/3.f)/aspect;
++    if(v[1]==-240) {
++        float factor=1.f+.075f*pon::zoom.load();
++        v[0]*=factor;
++        v[1]*=factor;
++    }
++    std::memcpy(data, v, 2*sizeof(float));
++    LOGR_FIRST(1,"Path of Neo: wide camera scale %.3f",v[0]/360.f);
++}
++
+ uint8_t* D3D12Backend::UploadVertexConstants(const State& s) {
+     Alloc vc = Upload(sizeof(s.vsc), 256);
+     std::memcpy(vc.cpu, s.vsc.data(), sizeof(s.vsc));
++    PonProjection(vc.cpu, screen_aspect_);
+     std::memcpy(last_vsc_.data(), s.vsc.data(), sizeof(s.vsc));
+     last_vsc_gpu_ = vc.gpu;
+     return vc.cpu;
+@@ -2321,7 +2519,7 @@ void D3D12Backend::CaptureTextures(const State& s, const DrawTextures& stages) {
+         ID3D12Resource* res = stages.res[i];
+         TextureDesc d;
+         if (!DescribeStage(s, i, d)) continue;
+-        bool tg = targets_.count(SizedTargetKey(d.data, Format(d.format).depth, d.width, d.height));
++        bool tg = stages.rt[i];
+         fprintf(cap_.file, " | t%d %08X fmt %X %ux%u%s%s", i, d.data, d.format, d.width, d.height,
+                 tg ? " target" : "", res ? "" : " unbound");
+         if (res) fprintf(cap_.file, " mips %u", stages.sv[i].Texture2D.MipLevels);
+@@ -2378,6 +2576,11 @@ void D3D12Backend::SetViewportScissor(const State& s, uint32_t gw) {
+     float H = float(bound_rt_ ? bound_rt_->h : bound_ds_->h);
+     float offset = PixelOffset(bound_rt_ ? *bound_rt_ : *bound_ds_, guest_w_, guest_h_);
+     float view[4] = {offset, offset, W, H};
++    if (motion_.mode == 2 && bound_ds_ && SceneSize(bound_ds_->gw,bound_ds_->gh) &&
++        s.rs[kRsZEnable]) {
++        view[0] += motion_.jitter_x;
++        view[1] += motion_.jitter_y;
++    }
+     D3D12_RECT rect = ViewportScissorRect(s, gw, W, H);
+     if (hooks_) hooks_->Viewport(s, bound_rt_ ? *bound_rt_ : *bound_ds_, view, rect);
+     D3D12_VIEWPORT vp{view[0], view[1], view[2], view[3], 0, 1};
+@@ -2514,6 +2717,94 @@ void D3D12Backend::DeliverReports() {
+     }
+ }
+ 
++// Sofdec can select either surface even when the decoder did not update
++// it. Track each surface independently, including consecutive repeats
++// of the same stale surface. Reuse the last picture, not the entire
++// presented frame: subtitles and fades still need to update.
++void D3D12Backend::SelectMovieFrame(const TextureDesc& tex, DrawTextures& stages) {
++    if (movie_frame_) return;
++    const uint64_t key=(uint64_t(tex.sign)<<32) | tex.data;
++    auto it=textures_.find(key);
++    if (it==textures_.end() || it->second.res.Get()!=stages.res[0]) return;
++    movie_frame_=true;
++    const MovieFrame input{key,it->second.whole};
++    movie_input_=input;
++    if (movie_older_.key==key && movie_older_.hash==input.hash) {
++        auto prev=textures_.find(movie_last_.key);
++        if (prev!=textures_.end() && prev->second.whole==movie_last_.hash &&
++            prev->second.res && !prev->second.swap) {
++            stages.res[0]=prev->second.res.Get();
++            FillTextureView(prev->second, tex, stages.sv[0]);
++            return;
++        }
++    }
++    if (movie_last_.key!=key) movie_older_=movie_last_;
++    movie_last_=input;
++}
++
++#include "pon_geometry_motion.inl"
++
++// The game's text and icons use alpha-blended screen quads from DXT5 atlases.
++// Accumulate premultiplied colour at output resolution, outside DLSS history.
++bool D3D12Backend::NativeUI(const State& s,const DrawShaders& sh,const PixelKey& pk,
++                             PsoKey& k,uint32_t count) {
++    if (!bound_rt_ || !s.textures[0]) return false;
++    TextureDesc tex;
++    if (count == 3 && !k.blend && !k.zen && bound_rt_->gw==640 && bound_rt_->gh==480 &&
++        sh.pkey==0xAAEF2EE5DF198BA5ULL && Describe(s.textures[0],tex) &&
++        tex.width==720 && tex.height==480 && tex.format==0x12) {
++        // The guest shrinks 720 to 640. Our two GPU surfaces are already
++        // identical in size, so sample the exact pixel without a box filter.
++        auto* src=FindTarget(s.rt,false);
++        auto it=targets_.find(SizedTargetKey(tex.data,false,720,480));
++        if (src && it!=targets_.end() && it->second.w==src->w && it->second.h==src->h) {
++            if (!copy_ps_) {
++                auto text=PixelHlsl(pk);
++                auto start=text.find("float4 t0 = spreadtap(");
++                if (start==std::string::npos) return false;
++                text.replace(start,text.find(';',start)-start,"float4 t0 = tex0.Load(int3(i.pos.xy,0))");
++                copy_ps_=shaders_.Register(std::move(text),"main","ps_5_0");
++                LOGR("Path of Neo: pixel-exact scene transfer");
++            }
++            k.ps=copy_ps_;
++        }
++        return false;
++    }
++    if (!app::Get().native_ui || count!=4 || !k.blend || k.src!=0x302 || k.dst!=0x303 ||
++        k.zwrite || k.sten || bound_rt_->gw!=720 || bound_rt_->gh!=480 ||
++        sh.vkey!=0x32E6583761EEC024ULL || sh.pkey!=0x3E935987262CE94DULL ||
++        !Describe(s.textures[0],tex) || tex.format!=0xF || tex.width!=256 || tex.height!=256 ||
++        tex.levels!=7 || !bb_w_ || !bb_h_) return false;
++    if (ui_layer_ && !ui_drawn_ && (ui_layer_->w != bb_w_ || ui_layer_->h != bb_h_)) {
++        ReleasePicture(ui_layer_);
++        ui_layer_ = nullptr;
++    }
++    if (!ui_layer_) {
++        ui_layer_=static_cast<Pic*>(MakePicture(bb_w_,bb_h_,kBgra,nullptr,0));
++        if (!ui_layer_) return false;
++        LOGR("Path of Neo: native text layer %ux%u",bb_w_,bb_h_);
++    }
++    if (!ui_ps_) {
++        auto text=PixelHlsl(pk);
++        auto start=text.find("float4 t0 = tex0.Sample(");
++        if (start==std::string::npos) return false;
++        text.replace(start,text.find(';',start)-start,R"(
++            float2 uv = tc0.xy/tc0.w + texsize[0].zw;
++            float4 t0 = tex0.SampleLevel(smp0,uv,0);
++            t0.a = smoothstep(.12,.88,t0.a))");
++        auto ret=text.find("return outc;");
++        if (ret==std::string::npos) return false;
++        text.insert(ret,"outc.rgb *= outc.a;\n");
++        ui_ps_=shaders_.Register(std::move(text),"main","ps_5_0");
++    }
++    k.has_ds=k.zen=k.sten=0;
++    k.rtfmt=kBgra;
++    k.samples=1;
++    k.ps=ui_ps_;
++    k.src=1; // premultiply RGB in the pixel shader
++    return true;
++}
++
+ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
+     if (SpriteOnStage3(s, prim)) {
+         Draw(SpriteStageZero(s), prim, start, count, indices);
+@@ -2552,6 +2843,27 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
+ 
+     // stage textures, then the pixel shader made for them
+     DrawTextures stages;
++    float movieZoom=1.f;
++    bool partialUI=false;
++    TextureDesc movieTex{};
++    if ((count==4 || count==6) && bound_rt_ && bound_rt_->gw==720 && bound_rt_->gh==480 &&
++        (sh.vkey==0x32E6583761EEC024ULL || sh.vkey==0x32E65837A22DC024ULL)) {
++        DrawConstants bounds{};
++        FillQuadConstants(a,bounds);
++        float width=bounds.quad[2]-bounds.quad[0];
++        partialUI=count==4 && width>0 && width<.995f;
++        if (width>=.995f && SimpleState(s,kMBlendEnable) &&
++            (!bound_ds_ || !s.rs[kRsZEnable] || !SimpleState(s,kMZWriteEnable)) &&
++            DescribeStage(s,0,movieTex) && movieTex.format==6 && movieTex.width==512 &&
++            movieTex.height==256 && movieTex.levels==1 && !movieTex.cube && movieTex.depth==1) {
++            float span=2.f*std::max(.5f-bounds.quad[1],bounds.quad[3]-.5f);
++            if (span>0 && span<=1.01f) {
++                stages.movie=true;
++                movieZoom=std::min(screen_aspect_*.75f,1.f/span);
++                LOGR_FIRST(1,"Path of Neo: movie span %.3f, zoom %.3f",span,movieZoom);
++            }
++        }
++    }
+     if (!BindStageTexturesAndTargets(s, stages)) return skip("no target");
+     PixelKey pk = MakePixelKey(s, stages.info);
+     pk.quad = sh.quad;
+@@ -2565,7 +2877,16 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
+     uint32_t stencil_ref = SimpleState(s, kMStencilRef) & 0xFF;
+     if (hooks_) hooks_->Pipeline(s, k, stencil_ref);
+     // a quad is a picture or a pass over the screen: left out it shows what lies under it, so it waits
+-    ID3D12PipelineState* pso = EnsurePipeline(k, count <= kQuadVertices);
++    PsoKey regular = k;
++    bool ui = NativeUI(s,sh,pk,k,count);
++    bool velocity = !ui && VelocityShaders(s,a,sh,pk,k);
++    ID3D12PipelineState* pso = EnsurePipeline(k, ui || count <= kQuadVertices);
++    if ((velocity || ui || k.ps!=regular.ps) && !pso) {
++        k = regular;
++        ui = false;
++        velocity = false;
++        pso = EnsurePipeline(k, count <= kQuadVertices);
++    }
+     if (!pso) return skip("shader or pipeline failed");
+     if (pso != binds_.pso) cl_->SetPipelineState(pso);
+     binds_.pso = pso;
+@@ -2579,6 +2900,8 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
+     // a z buffer draw into a w buffer (HUD quads) leaves its scale alone
+     if (bound_ds_ && k.zwrite && c.zparams[0] > 0) bound_ds_->wscale = c.zparams[0];
+     if (bound_ds_ && k.zwrite) LatchDepthPath(*bound_ds_, sh.prog, a);
++    if (bound_ds_ && k.zen && k.zwrite && SceneSize(bound_ds_->gw,bound_ds_->gh))
++        motion_.depth = bound_ds_;
+     if (bound_ds_ && (k.zwrite || k.sten)) LatchDepthWrite(*bound_ds_);
+ 
+     if (cap_.file) {
+@@ -2589,14 +2912,48 @@ void D3D12Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
+     }
+ 
+     // texture views and samplers, viewport and scissor, blend factor and stencil reference
++    if (stages.movie) SelectMovieFrame(movieTex,stages);
+     SetTextureViewsAndSamplers(s, a, stages);
+     SetViewportScissor(s, size.w);
+     SetBlendFactorStencilRef(s, stencil_ref);
++    if (velocity) BindVelocity(s,a,sh);
++    // Keep the original text layout and movie framing.
++    bool fit = ui || stages.movie || (partialUI && !stages.rt[0]);
++    if (ui) {
++        if (!ui_drawn_) FillPicture(*ui_layer_,nullptr,0);
++        ui_drawn_=true;
++        auto handle=Cpu(rtv_heap_.Get(),ui_layer_->view,rtv_inc_);
++        cl_->OMSetRenderTargets(1,&handle,FALSE,nullptr);
++        SetFullViewport(ui_layer_->w,ui_layer_->h);
++        binds_.rasterizer=false;
++    }
++    if (fit && screen_aspect_>4.f/3.f) {
++        float w=float(ui ? ui_layer_->w : bound_rt_->w);
++        float h=float(ui ? ui_layer_->h : bound_rt_->h);
++        float safe=w*(4.f/3.f)/screen_aspect_*movieZoom;
++        D3D12_VIEWPORT vp{(w-safe)*.5f,(h-h*movieZoom)*.5f,safe,h*movieZoom,0,1};
++        if (ui && combat_hud_.ammo(a,presents_)) vp.TopLeftX=0;
++        if (!ui && !stages.movie && stages.combat!=HudMaterial::Other)
++            vp.TopLeftX *= 1+combat_hud_.side(a,stages.combat,presents_);
++        cl_->RSSetViewports(1,&vp);
++        binds_.rasterizer=false;
++    }
+ 
+     // geometry, counted while the title runs a visibility test or F3 captures
+     uint32_t query = BeginCountedDraw(s);
+     DrawGeometry(a);
+     EndCountedDraw(s, query);
++    if (ui) {
++        auto rt=Cpu(rtv_heap_.Get(),bound_rt_->view,rtv_inc_);
++        auto ds=bound_ds_ ? Cpu(dsv_heap_.Get(),bound_ds_->view,dsv_inc_) : D3D12_CPU_DESCRIPTOR_HANDLE{};
++        cl_->OMSetRenderTargets(1,&rt,FALSE,bound_ds_ ? &ds : nullptr);
++    }
++    if (velocity) {
++        auto rt = Cpu(rtv_heap_.Get(),bound_rt_->view,rtv_inc_);
++        auto ds = Cpu(dsv_heap_.Get(),bound_ds_->view,dsv_inc_);
++        cl_->OMSetRenderTargets(1,&rt,FALSE,&ds);
++        binds_.vsc = 0;
++    }
+     if (!hooks_) return;
+     last_draw_ = {&a, &k};
+     hooks_->Drawn(*this, s, pk);
+@@ -2623,6 +2980,16 @@ void D3D12Backend::ClearTarget(Target& t, const State& s, const ClearArgs& c, st
+         float reversed = 1 - std::clamp(c.z, 0.0f, 1.0f);
+         cl_->ClearDepthStencilView(Cpu(dsv_heap_.Get(), t.view, dsv_inc_), cf, reversed, UINT8(c.stencil),
+                                    UINT(rs.size()), rs.data());
++        if ((c.flags & kClearZ) && geometry_.dirty && geometry_.map && SceneSize(t.gw,t.gh) &&
++            geometry_.map->w == t.w && geometry_.map->h == t.h) {
++            // A depth-only clear starts an overlay over the visible scene.
++            if (!(c.flags & kClearTarget) && reversed == 0) {
++                geometry_.layered = true;
++            } else {
++                float zero[4]{};
++                cl_->ClearRenderTargetView(Cpu(rtv_heap_.Get(),geometry_.map->view,rtv_inc_),zero,UINT(rs.size()),rs.data());
++            }
++        }
+     } else {
+         // pixels the CPU wrote before this clear go in first, a later upload would paint over the clear
+         if (LatchCpuWrite(t)) UploadTarget(t, s.rt);
+@@ -2920,7 +3287,22 @@ void D3D12Backend::BlitFrame(Pic& shown) {
+     binds_ = {};
+     Transition(shown.res, *shown.state, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+     float rows[12];
+-    Blit(shown.res, shown.fmt, uv, {.gamma = gamma_, .colour = FrameColour(rows) ? rows : nullptr});
++    const auto desc = shown.res->GetDesc();
++    const bool easu = app::Get().fsr_quality && desc.Height < vh && desc.Width <= vw;
++    if (last_frame_w_ != desc.Width || last_frame_h_ != desc.Height || last_easu_ != easu) {
++        last_frame_w_ = uint32_t(desc.Width);
++        last_frame_h_ = desc.Height;
++        last_easu_ = easu;
++        LOGR("Path of Neo: frame %ux%u -> %ux%u, EASU %s, samples %u",
++             last_frame_w_, last_frame_h_, bb_w_, bb_h_, easu ? "on" : "off", msaa_);
++    }
++    Blit(shown.res, shown.fmt, uv, {.gamma = gamma_, .taps = desc.Height > vh ? 2u : 1u,
++                                   .colour = FrameColour(rows) ? rows : nullptr, .easu = easu,
++                                   .sharpen = app::Get().temporal==1 ? 0.f : app::Get().sharpness*.01f});
++    if (ui_drawn_ && app::Get().temporal!=1) {
++        Transition(ui_layer_->res,*ui_layer_->state,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++        Blit(ui_layer_->res,kBgra,uv,{.alpha=true,.over=true});
++    }
+ }
+ 
+ void D3D12Backend::RenderUi() {
+@@ -2947,6 +3329,14 @@ void D3D12Backend::DrawFrame(Pic* shown, uint32_t bi) {
+         cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
+         bound_rt_ = bound_ds_ = nullptr;
+         if (shown) BlitFrame(*shown);
++        if (capture_motion_ && !hdr_out_) {
++            Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_COPY_SOURCE);
++            std::vector<uint8_t> pixels;
++            if (ReadBack(bb_[bi].Get(), bb_w_, bb_h_, pixels))
++                WriteBmp(cap_, "output", pixels, bb_w_, bb_h_);
++            Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_RENDER_TARGET);
++            cl_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
++        }
+         RenderUi();
+     }
+     Transition(bb_[bi].Get(), bs, D3D12_RESOURCE_STATE_PRESENT);
+@@ -3051,8 +3441,11 @@ Pic* D3D12Backend::ShownPicture(Target* t) {
+     return static_cast<Pic*>(p ? p : ReadTarget(*t));
+ }
+ 
++#include "pon_temporal.inl"
++
+ void D3D12Backend::Present(const Surface& front) {
+     PerfScope perf_present{g_perf.present};
++    capture_motion_ = cap_.file != nullptr;
+     if (cap_.file) {
+         FinishCapture(front);
+     } else if (g_capture.exchange(false) && CaptureOn()) {
+@@ -3066,11 +3459,15 @@ void D3D12Backend::Present(const Surface& front) {
+     bool written = t && fresh && DirtyEpoch(t->data);
+     if (t && (written || LatchCpuWrite(*t))) UploadTarget(*t, front);
+     Pic* shown = ShownPicture(t);
++    shown = TemporalFrame(shown);
++    AdvanceGeometry(!unfinished_ && motion_.valid && motion_.had_depth);
++    motion_.depth = nullptr;
+     if (ramp_dirty_) UploadGammaRamp();
+     Transition(lut_.Get(), lut_state_, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+ 
+     uint32_t bi = swap_->GetCurrentBackBufferIndex();
+     DrawFrame(shown, bi);
++    ui_drawn_=false;
+     Submit(false);
+     present_fence_[presents_ % (kFrames + 1)].store(fence_value_);
+     DeliverReports();
+@@ -3087,6 +3484,12 @@ void D3D12Backend::Present(const Surface& front) {
+     }
+ 
+     presents_++;
++    if (movie_frame_ && diag::Perf())
++        LOGR("SFD frame %llu hash %016llx cap %u hold %u input %016llx buffer %08x",(unsigned long long)presents_,
++             (unsigned long long)movie_last_.hash,app::TitleRate(),unsigned(hold),
++             (unsigned long long)movie_input_.hash,unsigned(movie_input_.key));
++    if (!movie_frame_) movie_last_=movie_older_=movie_input_={};
++    movie_frame_=false;
+     presents_seen_.store(presents_);
+     frame_++;
+     lent_.clear();
+@@ -3112,13 +3515,17 @@ void D3D12Backend::ApplySettings() {
+         msaa_set_ = app::Get().msaa;
+         msaa = Samples(msaa_set_);
+     }
+-    if (std::fabs(want - scale_) > 1e-4f || remake || msaa != msaa_) {
++    float aspect = app::FrameAspect();
++    if (std::fabs(want - scale_) > 1e-4f || remake || msaa != msaa_ || aspect != screen_aspect_) {
++        screen_aspect_ = aspect;
+         Flush();
++        ResetTemporal();
+         msaa_ = msaa;
+         for (auto& [key, tg] : targets_) (tg.depth ? free_dsv_ : free_rtv_).push_back(tg.view);
+         targets_.clear();
+         for (auto& [data, m] : target_mips_) ReleaseTargetMips(m);
+         target_mips_.clear();
++        ReleaseTargetMips(light_cube_);
+         scale_ = want;
+         bound_rt_ = bound_ds_ = nullptr;
+         ReleasePictures();
+diff --git a/runtime/gpu/pass_hlsl.h b/runtime/gpu/pass_hlsl.h
+index 92cc854..36d04cf 100644
+--- a/runtime/gpu/pass_hlsl.h
++++ b/runtime/gpu/pass_hlsl.h
+@@ -14,6 +14,11 @@ Texture2D img : register(t0);
+ Texture2D lut : register(t1);
+ SamplerState ls : register(s0);
+ SamplerState ps : register(s1);
++#ifdef AMD_EASU
++float4 FsrEasuRF(float2 p) { return img.GatherRed(ls,p); }
++float4 FsrEasuGF(float2 p) { return img.GatherGreen(ls,p); }
++float4 FsrEasuBF(float2 p) { return img.GatherBlue(ls,p); }
++#endif
+ struct O { float4 p : SV_Position; float2 uv : TEXCOORD0; };
+ O vs(uint id : SV_VertexID) {
+     O o;
+@@ -24,12 +29,37 @@ O vs(uint id : SV_VertexID) {
+ }
+ float4 psmain(O i) : SV_Target {
+     float4 c = 0;
++#ifdef AMD_EASU
++    uint w, h;
++    img.GetDimensions(w,h);
++    float2 dst = round(rcp(fwidth(i.uv)));
++    uint4 easu0,easu1,easu2,easu3;
++    FsrEasuCon(easu0,easu1,easu2,easu3,w,h,w,h,dst.x,dst.y);
++    float3 rgb;
++    FsrEasuF(rgb,uint2(i.uv*dst),easu0,easu1,easu2,easu3);
++    c = float4(rgb,1);
++#else
+     int n = max((int)opts.z, 1);
+     float2 px = fwidth(i.uv);
+     for (int y = 0; y < n; y++)
+         for (int x = 0; x < n; x++) c += img.SampleLevel(ls, i.uv + px * ((float2(x, y) + 0.5) / n - 0.5), 0);
+     c /= n * n;
++#endif
++#ifdef PON_SHARPEN
++    // Sample at the output pixel scale. Limit overshoot near contrast edges.
++    float2 stepUV = fwidth(i.uv) * 1.5;
++    float3 a = img.SampleLevel(ls,i.uv + float2(stepUV.x,0),0).rgb;
++    float3 b = img.SampleLevel(ls,i.uv - float2(stepUV.x,0),0).rgb;
++    float3 d1 = img.SampleLevel(ls,i.uv + float2(0,stepUV.y),0).rgb;
++    float3 e1 = img.SampleLevel(ls,i.uv - float2(0,stepUV.y),0).rgb;
++    float3 delta = c.rgb - (a+b+d1+e1)*.25;
++    float3 hi = max(max(a,b),max(d1,e1));
++    float3 lo = min(min(a,b),min(d1,e1));
++    float3 limit = .025 + .13 * (hi-lo);
++    c.rgb = saturate(c.rgb + opts.w * clamp(2.4*delta,-limit,limit));
++#else
+     c.rgb *= opts.w;
++#endif
+     if (opts.x > 0) c.rgb = float3(lut.Sample(ps, float2(c.r, 0.5)).r, lut.Sample(ps, float2(c.g, 0.5)).g, lut.Sample(ps, float2(c.b, 0.5)).b);
+ #ifdef COLOUR
+     // a colour matrix on linear colour, FrameColour's rows
+diff --git a/runtime/gpu/vulkan.cpp b/runtime/gpu/vulkan.cpp
+index 0cb4075..2971eb5 100644
+--- a/runtime/gpu/vulkan.cpp
++++ b/runtime/gpu/vulkan.cpp
+@@ -28,6 +28,7 @@
+ #include "core/diag.h"
+ #include "core/log.h"
+ #include "gpu/backend_common.h"
++#include "pon_presentation.h"
+ #include "gpu/capture.h"
+ #include "gpu/render_hooks.h"
+ #include "gpu/shader_builds.h"
+@@ -35,6 +36,7 @@
+ #include "gpu/texturedumper.h"
+ #include "kernel/kernel.h"
+ #include "kernel/memory.h"
++#include "pon_controls.h"
+ 
+ using Microsoft::WRL::ComPtr;
+ 
+@@ -429,6 +431,8 @@ constexpr VkBlendFactor kPassDest[] = {VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE
+                                        VK_BLEND_FACTOR_ONE};
+ 
+ struct Tex {
++    HudMaterial combat = HudMaterial::Other;
++    const char* prompt = nullptr;
+     Image img;
+     TextureDesc d;
+     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+@@ -447,6 +451,9 @@ struct Tex {
+ 
+ // a draw's four texture stages: BindStageTexturesAndTargets fills them, the constants, views and samplers read them
+ struct DrawTextures : StageInfo {
++    bool movie = false;
++    HudMaterial combat = HudMaterial::Other;
++    bool prompt = false;
+     VkImageView view[kStages];
+     uint32_t levels[kStages];  // mip levels of the view
+ };
+@@ -708,6 +715,8 @@ private:
+         uint64_t written = 0;  // the newest level write it holds
+     };
+     std::unordered_map<uint32_t, TargetMips> target_mips_;
++    TargetMips light_cube_;
++    VkImageView BindLightCube(const TextureDesc& d);
+     VkImageView BindTargetMips(const TextureDesc& d, Target& t, uint32_t& levels);
+     void CopyToLevel(Image& src, Image& dst, uint32_t level);
+     VkImageView BindDepthBits(const TextureDesc& d, Target& z, int stage, DrawTextures& stages);
+@@ -777,6 +786,12 @@ private:
+     bool EnsureOutTargets();
+     void DrawHdr10Frame(const Image* shown, Image& bb);
+     void BlitFrame(const Image& shown);
++    bool NativeUI(const State&, const DrawShaders&, const PixelKey&, PsoKey&, uint32_t, bool);
++    Image ui_layer_{};
++    CombatHud combat_hud_;
++    bool ui_drawn_ = false;
++    uint64_t ui_ps_ = 0;
++    uint64_t scene_copy_ps_ = 0;
+     void RenderUi();
+     void PresentImage(uint32_t index);
+     void ResetFrame();
+@@ -895,7 +910,11 @@ private:
+     uint32_t recent_used_next_ = 0;
+     WriteLatch write_latch_;  // LatchTargetWrite's last look at a bound target
+     std::unordered_map<uint64_t, Tex> textures_;  // by data address, a P8 texture's with its palette's above
++    struct MovieFrame { uint64_t key = 0, hash = 0; };
++    MovieFrame movie_last_{}, movie_older_{}, movie_input_{};
++    bool movie_frame_ = false;
+     std::unordered_map<uint64_t, Tex> pack_textures_;  // texture pack images by key, kept for the run
++    std::unordered_map<std::string, Tex> pc_prompts_;
+     Target* bound_rt_ = nullptr;
+     Target* bound_ds_ = nullptr;
+     Target* draw_rt_ = nullptr;  // the draw's targets, the bound ones go when a texture's target is made again
+@@ -903,6 +922,7 @@ private:
+     uint32_t guest_w_ = 640;
+     uint32_t guest_h_ = 480;
+     float scale_ = 1.0f;
++    float screen_aspect_ = 0;
+     uint32_t msaa_ = 1;      // samples the screen sized targets take
+     uint32_t msaa_set_ = 0;  // the setting they came from
+ 
+@@ -990,6 +1010,7 @@ bool VulkanBackend::Init(uint32_t width, uint32_t height) {
+     CreateSamplers();
+     if (!InitUi()) return false;
+     scale_ = app::RenderScale(guest_h_);
++    screen_aspect_ = app::FrameAspect();
+     msaa_set_ = app::Get().msaa;
+     msaa_ = Samples(msaa_set_);
+     texturedumper::Update();
+@@ -1021,6 +1042,7 @@ VulkanBackend::~VulkanBackend() {
+             DestroyImage(t.fb);
+         }
+         for (auto& [data, m] : target_mips_) DestroyImage(m.img);
++        DestroyImage(light_cube_.img);
+         for (auto& [data, b] : depth_bits_) DestroyImage(b);
+         for (auto& p : pictures_) {
+             DestroyImage(p->own);
+@@ -1028,6 +1050,8 @@ VulkanBackend::~VulkanBackend() {
+         }
+         for (auto& [key, tx] : textures_) DestroyImage(tx.img);
+         for (auto& [key, tx] : pack_textures_) DestroyImage(tx.img);
++        for (auto& [key, tx] : pc_prompts_) DestroyImage(tx.img);
++        DestroyImage(ui_layer_);
+         for (auto& [data, l] : late_) {
+             for (Buffer& b : l.rb) DestroyBuffer(b);
+             DestroyImage(l.down);
+@@ -2037,13 +2061,22 @@ void VulkanBackend::DrawFullScreen(VkPipeline p, const void* constants, size_t b
+ 
+ // into the open target, which SetBlitTarget or the caller set with its viewport; src readable
+ void VulkanBackend::Blit(VkImageView src, const float uvrect[4], const BlitOptions& o) {
+-    const char* hlsl = o.colour ? BlitColourHlsl() : kBlitHlsl;
++    const char* hlsl = PresentationShader(o.colour != nullptr, o.easu, o.sharpen > 0);
+     uint32_t samples = open_color_->samples;
+     PassBlend blend = o.over ? PassBlend::Over : PassBlend::None;
+     VkPipeline p = EnsurePassPipeline({hlsl, "vs", "psmain", Vk(o.rtv), blend, kAllChannels, samples});
++    bool sharpen = o.sharpen > 0;
++    if (!p && (o.easu || sharpen)) {
++        LOGR_FIRST(1,"Vulkan: presentation shader unavailable, using linear scaling");
++        p = EnsurePassPipeline({PresentationShader(o.colour != nullptr,false,false), "vs", "psmain",
++                                Vk(o.rtv), blend, kAllChannels, samples});
++        sharpen = false;
++    } else if (p && o.easu) {
++        LOGR_FIRST(1,"Vulkan: AMD FSR 1 EASU pipeline active");
++    }
+     if (!p) return;
+     float c[20] = {uvrect[0], uvrect[1], uvrect[2], uvrect[3],
+-                   o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f, float(o.taps), o.mul};
++                   o.gamma ? 1.0f : 0.0f, o.alpha ? 1.0f : 0.0f, float(o.taps), sharpen ? o.sharpen : o.mul};
+     if (o.colour) std::memcpy(c + 8, o.colour, 12 * sizeof(float));
+     const VkImageView views[kStages] = {src, lut_.view};
+     DrawFullScreen(p, c, sizeof(c), views);
+@@ -2125,6 +2158,10 @@ bool VulkanBackend::CreateTargetResource(Target& t, const Surface& s) {
+     if (hooks_) hooks_->MakeTarget(s, t.depth, t.gw, t.gh, sc, samples, t.fmt);
+     t.w = std::max(1u, uint32_t(std::lround(t.gw * sc)));
+     t.h = std::max(1u, uint32_t(std::lround(t.gh * sc)));
++    // Match the final viewport's pixel density before post-processing and FSR.
++    // Leave the guest coordinates, shadow maps and lighting faces intact.
++    if ((t.gw == guest_w_ && t.gh == guest_h_) || (t.gw == 720 && t.gh == 480))
++        t.w = std::max(1u, uint32_t(std::lround(t.h * screen_aspect_)));
+     ImageDesc d{t.depth ? kDepthVk : Vk(t.fmt), t.w, t.h, t.depth ? kDepthUsage : kColorUsage};
+     d.samples = samples;
+     if (!CreateImage(d, t.img)) return false;
+@@ -2156,6 +2193,8 @@ void VulkanBackend::ReleaseTargets() {
+     for (auto& [data, m] : target_mips_) Retire(m.img);
+     for (auto& [data, b] : depth_bits_) Retire(b);
+     target_mips_.clear();
++    Retire(light_cube_.img);
++    light_cube_ = {};
+     depth_bits_.clear();
+     bound_rt_ = bound_ds_ = nullptr;
+ }
+@@ -2382,6 +2421,49 @@ bool VulkanBackend::BindStageTexturesAndTargets(const State& s, DrawTextures& st
+     return true;
+ }
+ 
++// Path of Neo renders the six RGB565 lighting faces directly on the GPU.
++// The guest copy doesn't contain these writes.
++VkImageView VulkanBackend::BindLightCube(const TextureDesc& d) {
++    Target* faces[6];
++    uint64_t newest = 0;
++    const uint32_t stride = FaceSize(d);
++    for (uint32_t f = 0; f < 6; ++f) {
++        auto it = targets_.find(SizedTargetKey(d.data + f * stride, false, d.width, d.height));
++        if (it == targets_.end()) return VK_NULL_HANDLE;
++        Target& t = it->second;
++        if (!t.written || !t.img.image || t.img.samples != 1 || &t == draw_rt_ || t.w != t.h)
++            return VK_NULL_HANDLE;
++        if (f && (t.w != faces[0]->w || t.img.format != faces[0]->img.format)) return VK_NULL_HANDLE;
++        faces[f] = &t;
++        newest = std::max(newest, t.written);
++    }
++    auto& m = light_cube_;
++    const Image& first = faces[0]->img;
++    if (!m.img.image || m.img.w != first.w || m.img.format != first.format) {
++        Retire(m.img);
++        m = {};
++        ImageDesc desc{first.format, first.w, first.h, kTextureUsage};
++        desc.cube = true;
++        if (!CreateImage(desc, m.img)) return VK_NULL_HANDLE;
++        LOGR("Vulkan: GPU light cube %ux%u", first.w, first.h);
++    }
++    if (m.written != newest) {
++        Transition(m.img, kCopyDest);
++        for (uint32_t f = 0; f < 6; ++f) {
++            Image& src = faces[f]->img;
++            Transition(src, kCopySource);
++            VkImageCopy copy{};
++            copy.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++            copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, f, 1};
++            copy.extent = {src.w, src.h, 1};
++            vkCmdCopyImage(Cmd(), src.image, kCopySource, m.img.image, kCopyDest, 1, &copy);
++        }
++        m.written = newest;
++    }
++    Transition(m.img, kReadOnly);
++    return m.img.view;
++}
++
+ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures& stages) {
+     TexInfo& info = stages.info[stage];
+     info = {};
+@@ -2394,6 +2476,16 @@ VkImageView VulkanBackend::BindTexture(const State& s, int stage, DrawTextures&
+     const FormatInfo& fi = Format(d.format);
+     info.kind = TextureKind(d);
+     info.rect = d.linear;
++    // Both SFD buffers belong to the CPU decoder, even if a previous level
++    // used their addresses for render targets.
++    if (stage == 0 && stages.movie) return BindGuestTexture(s, stage, d, fi, stages);
++    if (d.cube && d.format == 5 && d.width == 64 && d.height == 64 && d.levels == 1) {
++        if (auto cube = BindLightCube(d)) {
++            stages.rt[stage] = true;
++            info.flags |= kTexTarget;
++            return cube;
++        }
++    }
+     // rendered by the GPU: sample the target itself; DXT data loaded over a target's memory is not it
+     uint64_t alt = 0;
+     bool box = true;
+@@ -2516,6 +2608,7 @@ bool SameTexture(const Tex& tx, const TextureDesc& d) {
+ }
+ 
+ // a texture in guest memory: made again when its layout changed, uploaded again when its bytes did
++#include "pon_prompts.inl"
+ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const TextureDesc& d, const FormatInfo& fi,
+                                             DrawTextures& stages) {
+     TexInfo& info = stages.info[stage];
+@@ -2533,25 +2626,59 @@ VkImageView VulkanBackend::BindGuestTexture(const State& s, int stage, const Tex
+         tx.palette = palette.hash;
+         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
+         auto perf_t = PerfClock::now();
+-        uint64_t sig = MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
++        const bool video = stages.movie && stage == 0;
++        uint64_t sig = video ? HashTexture(d) : MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
+         g_perf.sig += PerfMs(perf_t);
+         if (sig != tx.sig || !same) {
+             PerfScope perf_up{g_perf.texup};
+             g_perf.texups++;
+             g_perf.texup_bytes += total;
+             tx.sig = sig;
+-            tx.whole = HashTexture(d);
++            tx.whole = video ? sig : HashTexture(d);
++            tx.combat = CombatTexture(d,p);
++            tx.prompt = d.width==32 && d.height==32 && d.format==15 && d.levels==4 && !d.cube
++                ? PromptLabel(p) : nullptr;
+             UploadTexture(tx, d, fi, p, colours);
+             tx.pack_gen = 0;
+         }
+     }
+     if (tx.pack_gen != texturedumper::Generation()) LatchPackKey(tx, d, fi, colours);
+     if (tx.pack_key) LatchPackImage(tx);
++    if (stage == 0) stages.prompt = tx.prompt != nullptr;
++    if (tx.prompt && !pon::controller.load()) {
++        auto [it,first] = pc_prompts_.try_emplace(tx.prompt);
++        if (first) {
++            texturedumper::Image image;
++            if (MakePrompt(tx.prompt,image)) CreatePackTexture(it->second,image);
++            if (it->second.img.view) LOGR("Vulkan PC prompt: %s",tx.prompt);
++        }
++        if (it->second.img.view) {
++            stages.levels[stage] = it->second.levels;
++            return it->second.img.view;
++        }
++    }
++    if (stage==0) stages.combat=tx.combat;
+     const Tex& drawn = tx.swap ? *tx.swap : tx;
+     stages.levels[stage] = drawn.levels;
+     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
+     info.flags |= uint8_t(d.sign * kTexSign);
+     if (hooks_) hooks_->Sampled(d, nullptr, tx.flags, info);
++    // The title alternates surfaces even when the decoder hasn't filled
++    // the next one yet. Keep drawing fades and text over the latest picture.
++    if (stage == 0 && stages.movie && !movie_frame_ && !tx.swap) {
++        movie_frame_ = true;
++        movie_input_ = {key, tx.whole};
++        if (movie_older_.key == key && movie_older_.hash == tx.whole) {
++            auto prev = textures_.find(movie_last_.key);
++            if (prev != textures_.end() && prev->second.whole == movie_last_.hash &&
++                prev->second.img.view && !prev->second.swap) {
++                prev->second.frame = presents_ + 1;
++                return prev->second.img.view;
++            }
++        }
++        if (movie_last_.key != key) movie_older_ = movie_last_;
++        movie_last_ = movie_input_;
++    }
+     return drawn.img.view;
+ }
+ 
+@@ -2970,7 +3097,7 @@ void VulkanBackend::SetViewportScissor(const State& s, uint32_t gw) {
+     float H = float(bound_rt_ ? bound_rt_->h : bound_ds_->h);
+     float offset = PixelOffset(bound_rt_ ? *bound_rt_ : *bound_ds_, guest_w_, guest_h_);
+     float view[4] = {offset, offset, W, H};
+-    RECT rect = ViewportScissorRect(s, gw, W, H);
++    RECT rect = ViewportScissorRect(s, gw, W, H, (bound_rt_ ? bound_rt_ : bound_ds_)->gh);
+     if (hooks_) hooks_->Viewport(s, bound_rt_ ? *bound_rt_ : *bound_ds_, view, rect);
+     SetViewport(view[0], view[1], view[2], view[3]);
+     SetScissor(rect);
+@@ -3037,6 +3164,51 @@ struct DrawEnd {
+     }
+ };
+ 
++// Only lift the title's font atlas and recognised button glyphs. Other translucent
++// quads (including the scene's post-processing) must stay on the guest surface.
++bool VulkanBackend::NativeUI(const State& s, const DrawShaders& sh, const PixelKey& pk,
++                             PsoKey& k, uint32_t count, bool prompt) {
++    if (!app::Get().native_ui || !bound_rt_ || !s.textures[0] || !bb_w_ || !bb_h_ ||
++        count != 4 || !k.blend || k.src != 0x302 || k.dst != 0x303 || k.zwrite || k.sten ||
++        bound_rt_->gw != 720 || bound_rt_->gh != 480 ||
++        sh.vkey != 0x32E6583761EEC024ULL || sh.pkey != 0x3E935987262CE94DULL) return false;
++    TextureDesc tex;
++    if (!prompt && (!Describe(s.textures[0],tex) || tex.format != 15 || tex.width != 256 ||
++                    tex.height != 256 || tex.levels != 7)) return false;
++    if (!ui_ps_) {
++        auto source = PixelHlsl(pk);
++        auto first = source.find("float4 t0 = tex0.Sample(");
++        if (first == std::string::npos) return false;
++        auto end = source.find(';',first);
++        if (end == std::string::npos) return false;
++        source.replace(first,end-first,R"(
++            float2 uv = tc0.xy/tc0.w + texsize[0].zw;
++            float4 t0 = tex0.SampleLevel(smp0,uv,0);
++            t0.a = smoothstep(.12,.88,t0.a))");
++        auto ret = source.find("return outc;");
++        if (ret == std::string::npos) return false;
++        source.insert(ret,"outc.rgb *= outc.a;\n");
++        ui_ps_ = shaders_.Register(std::move(source),"main","ps_6_0");
++    }
++    if (!ui_drawn_) {
++        const float aspect = app::FrameAspect();
++        const float width = std::min(float(bb_w_),bb_h_*aspect);
++        uint32_t w = uint32_t(std::round(width)), h = uint32_t(std::round(width/aspect));
++        if (ui_layer_.image && (ui_layer_.w != w || ui_layer_.h != h)) Retire(ui_layer_);
++        if (!ui_layer_.image) {
++            if (!CreateImage({Vk(kBgra),w,h,kColorUsage},ui_layer_)) return false;
++            LOGR("Vulkan: native UI layer %ux%u",w,h);
++        }
++    }
++    k.has_ds = k.zen = k.sten = 0;
++    k.samples = 1;
++    k.rtfmt = kBgra;
++    k.ps = ui_ps_;
++    k.src = 1;
++    k.wmask = kAllChannels;
++    return true;
++}
++
+ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) {
+     if (SpriteOnStage3(s, prim)) {
+         Draw(SpriteStageZero(s), prim, start, count, indices);
+@@ -3080,6 +3252,18 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
+ 
+     // stage textures, then the pixel shader made for them
+     DrawTextures stages;
++    if ((count == 4 || count == 6) && bound_rt_ && bound_rt_->gw == 720 && bound_rt_->gh == 480 &&
++        (sh.vkey == 0x32E6583761EEC024ULL || sh.vkey == 0x32E65837A22DC024ULL) &&
++        SimpleState(s, kMBlendEnable) && (!bound_ds_ || !s.rs[kRsZEnable] || !SimpleState(s, kMZWriteEnable))) {
++        TextureDesc tex;
++        if (DescribeStage(s, 0, tex) && tex.format == 6 && tex.width == 512 && tex.height == 256 &&
++            tex.levels == 1 && !tex.cube && tex.depth == 1) {
++            DrawConstants bounds{};
++            FillQuadConstants(a, bounds);
++            float span = 2.f * std::max(.5f - bounds.quad[1], bounds.quad[3] - .5f);
++            stages.movie = bounds.quad[2] - bounds.quad[0] >= .995f && span > 0 && span <= 1.01f;
++        }
++    }
+     if (!BindStageTexturesAndTargets(s, stages)) return skip("no target");
+     PixelKey pk = MakePixelKey(s, stages.info);
+     pk.quad = sh.quad;
+@@ -3092,8 +3276,44 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
+     k.sprite = sh.sprite;
+     uint32_t stencil_ref = SimpleState(s, kMStencilRef) & 0xFF;
+     if (hooks_) hooks_->Pipeline(s, k, stencil_ref);
++    // The guest's final 720 -> 640 box filter would blur two equal-sized
++    // widescreen images. Preserve the rest of the original pixel shader.
++    if (count == 3 && !k.blend && !k.zen && bound_rt_ && bound_rt_->gw == 640 &&
++        bound_rt_->gh == 480 && sh.pkey == 0xAAEF2EE5DF198BA5ULL && stages.rt[0]) {
++        TextureDesc tex;
++        if (DescribeStage(s, 0, tex) && tex.width == 720 && tex.height == 480 && tex.format == 0x12) {
++            auto it = targets_.find(SizedTargetKey(tex.data, false, 720, 480));
++            if (it != targets_.end() && it->second.w == bound_rt_->w && it->second.h == bound_rt_->h) {
++                if (!scene_copy_ps_) {
++                    auto source = PixelHlsl(pk);
++                    auto first = source.find("float4 t0 = spreadtap(");
++                    auto end = source.find(';', first);
++                    if (end != std::string::npos) {
++                        source.replace(first, end - first, "float4 t0 = tex0.Load(int3(i.pos.xy,0))");
++                        scene_copy_ps_ = shaders_.Register(std::move(source), "main", "ps_6_0");
++                    }
++                }
++                if (scene_copy_ps_) k.ps = scene_copy_ps_;
++            }
++        }
++    }
+     // a quad is a picture or a pass over the screen: left out it shows what lies under it, so it waits
+-    VkPipeline pipeline = EnsurePipeline(k, count <= kQuadVertices);
++    const auto normal = k;
++    bool ui = NativeUI(s,sh,pk,k,count,stages.prompt);
++    VkPipeline pipeline = EnsurePipeline(k, ui || count <= kQuadVertices);
++    if (scene_copy_ps_ && k.ps == scene_copy_ps_) {
++        if (pipeline) {
++            LOGR_FIRST(1, "Vulkan: pixel-exact scene transfer %ux%u", bound_rt_->w, bound_rt_->h);
++        } else {
++            k.ps = sh.ph;
++            pipeline = EnsurePipeline(k, true);
++        }
++    }
++    if (!pipeline && ui) {
++        ui = false;
++        k = normal;
++        pipeline = EnsurePipeline(k,true);
++    }
+     if (!pipeline) return skip("shader or pipeline failed");
+ 
+     // constants, texture views and samplers, then the draw in its targets' instance
+@@ -3114,10 +3334,29 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
+         CaptureShaders(cap_, s, a, sh, pk);
+     }
+     SetTextureViewsAndSamplers(s, a, stages, b);
+-    BeginRendering(bound_rt_ ? &bound_rt_->img : nullptr, bound_ds_ ? &bound_ds_->img : nullptr);
++    if (ui) {
++        if (!ui_drawn_) ClearWhole(ui_layer_,false);
++        ui_drawn_ = true;
++        BeginRendering(&ui_layer_,nullptr);
++    } else BeginRendering(bound_rt_ ? &bound_rt_->img : nullptr, bound_ds_ ? &bound_ds_->img : nullptr);
+     vkCmdBindPipeline(Cmd(), VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+     PushBindings(b);
+-    SetViewportScissor(s, size.w);
++    if (ui) {
++        float w = float(ui_layer_.w), h = float(ui_layer_.h);
++        float safe = std::min(w,h*4.f/3.f);
++        SetViewport(combat_hud_.ammo(a,presents_) ? 0.f : (w-safe)*.5f,0,safe,h);
++        SetScissor({0,0,LONG(ui_layer_.w),LONG(ui_layer_.h)});
++    } else {
++        SetViewportScissor(s, size.w);
++        if (stages.combat!=HudMaterial::Other && count==4 && bound_rt_ && bound_rt_->gw==720 && bound_rt_->gh==480 &&
++            (sh.vkey==0x32E6583761EEC024ULL || sh.vkey==0x32E65837A22DC024ULL)) {
++            if (int side=combat_hud_.side(a,stages.combat,presents_)) {
++                float w=float(bound_rt_->w), safe=std::min(w,w*(4.f/3.f)/app::FrameAspect());
++                SetViewport((w-safe)*.5f*(1+side),0,safe,float(bound_rt_->h));
++                LOGR_FIRST(3,"Vulkan: combat HUD anchor %d",side);
++            }
++        }
++    }
+     SetBlendFactorStencilRef(s, stencil_ref);
+ 
+     // geometry, counted while the title runs a visibility test or F3 captures
+@@ -3287,6 +3526,7 @@ void VulkanBackend::CopyByDraw(const Target& src_t, Image& src, Target& dst_t, c
+     float gh = src_t.gh * l.ky;
+     float src_scale = float(src_t.w) / gw;
+     float dst_scale = float(dst_t.w) / dst_t.gw;
++    float dst_y = float(dst_t.h) / dst_t.gh;
+     bool listed = l.count && l.src_rects;
+     uint32_t n = listed ? l.count : 1;
+     for (uint32_t i = 0; i < n; i++) {
+@@ -3296,9 +3536,9 @@ void VulkanBackend::CopyByDraw(const Target& src_t, Image& src, Target& dst_t, c
+         if (listed) r = ReadDrawnRect(l.src_rects, l.dst_points, i);
+         if (r.x1 <= r.x0 || r.y1 <= r.y0) continue;
+         float x = r.dx * dst_scale;
+-        float y = r.dy * dst_scale;
++        float y = r.dy * dst_y;
+         float w = (r.x1 - r.x0) * dst_scale;
+-        float h = (r.y1 - r.y0) * dst_scale;
++        float h = (r.y1 - r.y0) * dst_y;
+         // a Vulkan scissor starts inside the target
+         RECT scissor{std::max(LONG(x), 0L), std::max(LONG(y), 0L), std::min(LONG(x + w), LONG(dst_t.w)),
+                      std::min(LONG(y + h), LONG(dst_t.h))};
+@@ -3318,6 +3558,7 @@ void VulkanBackend::CopyByRegion(Image& src, Target& dst_t, const CopyList& l) {
+     Transition(dst_t.img, kCopyDest);
+     EndRendering();
+     float dst_scale = float(dst_t.w) / dst_t.gw;
++    float dst_y = float(dst_t.h) / dst_t.gh;
+     bool listed = l.count && l.src_rects;
+     uint32_t n = listed ? l.count : 1;
+     std::vector<VkImageCopy> regions;
+@@ -3331,15 +3572,15 @@ void VulkanBackend::CopyByRegion(Image& src, Target& dst_t, const CopyList& l) {
+         if (listed) {
+             GuestRect r = ReadGuestRect(l.src_rects, i);
+             left = ScaleUnsigned(r.left, dst_scale);
+-            top = ScaleUnsigned(r.top, dst_scale);
++            top = ScaleUnsigned(r.top, dst_y);
+             right = std::min(ScaleUnsigned(r.right, dst_scale), src.w);
+-            bottom = std::min(ScaleUnsigned(r.bottom, dst_scale), src.h);
++            bottom = std::min(ScaleUnsigned(r.bottom, dst_y), src.h);
+             dx = left;
+             dy = top;
+             if (l.dst_points) {
+                 GuestPoint p = ReadGuestPoint(l.dst_points, i);
+                 dx = ScaleUnsigned(p.x, dst_scale);
+-                dy = ScaleUnsigned(p.y, dst_scale);
++                dy = ScaleUnsigned(p.y, dst_y);
+             }
+         }
+         if (right <= left || bottom <= top || dx >= dst_t.w || dy >= dst_t.h) continue;
+@@ -3380,7 +3621,9 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
+     CopyList l{.count = count, .src_rects = src_rects, .dst_points = dst_points, .kx = src_kx, .ky = src_ky};
+     Image* from = Flat(*src_t);
+     if (!from) return;
+-    if (src_t->fmt != dst_t->fmt || dst_t->img.samples > 1 || src_kx != 1 || src_ky != 1) {
++    bool differentScale = src_t->w * dst_t->gw != dst_t->w * src_t->gw ||
++                          src_t->h * dst_t->gh != dst_t->h * src_t->gh;
++    if (src_t->fmt != dst_t->fmt || dst_t->img.samples > 1 || src_kx != 1 || src_ky != 1 || differentScale) {
+         // formats or scales differ, or every sample has to be written: drawn across
+         CopyByDraw(*src_t, *from, *dst_t, l);
+         return;
+@@ -3395,7 +3638,21 @@ void VulkanBackend::Copy(const Surface& src, const Surface& dst, uint32_t count,
+ 
+ void VulkanBackend::FinishCapture(const Surface& front) {
+     CapStep(Surface{});
+-    if (Target* f = FindTarget(front, false)) CapSave(*f, "final");
++    if (Target* f = FindTarget(front, false)) {
++        CapSave(*f, "final");
++        // The guest surface alone omits both scaling and the native UI.
++        Image preview;
++        if (Image* scene = Flat(*f); scene && bb_w_ && bb_h_ &&
++            CreateImage({kSwapFormat,bb_w_,bb_h_,kColorUsage},preview)) {
++            Transition(*scene,kReadOnly);
++            if (ui_drawn_) Transition(ui_layer_,kReadOnly);
++            ClearWhole(preview,false);
++            SetBlitTarget(preview);
++            BlitFrame(*scene);
++            CapSave(preview,bb_w_,bb_h_,1,"output");
++            Retire(preview);
++        }
++    }
+     for (const CapTex& t : cap_tex_) {
+         char name[32];
+         snprintf(name, sizeof(name), "tex_%08X", t.data);
+@@ -3580,6 +3837,7 @@ bool VulkanBackend::Acquire(VkSemaphore acquired, uint32_t& index) {
+ }
+ 
+ void VulkanBackend::DrawFrame(Image* shown, uint32_t index) {
++    if (ui_drawn_) Transition(ui_layer_,kReadOnly);
+     if (shown) Transition(*shown, kReadOnly);
+     Image& bb = swap_images_[index];
+     // what the image held is not kept
+@@ -3642,7 +3900,11 @@ void VulkanBackend::BlitFrame(const Image& shown) {
+     SetViewport((w - vw) / 2, (h - vh) / 2, vw, vh);
+     SetScissor({0, 0, LONG(bb_w_), LONG(bb_h_)});
+     float rows[12];
+-    Blit(shown.view, uv, {.gamma = gamma_, .colour = FrameColour(rows) ? rows : nullptr});
++    bool easu = app::Get().fsr_quality && shown.h < vh && shown.w <= vw;
++    if (easu) LOGR_FIRST(1,"Vulkan FSR input %ux%u, viewport %.0fx%.0f",shown.w,shown.h,vw,vh);
++    Blit(shown.view, uv, {.gamma = gamma_, .colour = FrameColour(rows) ? rows : nullptr,
++                          .easu = easu, .sharpen = app::Get().sharpness * .01f});
++    if (ui_drawn_) Blit(ui_layer_.view,uv,{.alpha=true,.over=true});
+ }
+ 
+ void VulkanBackend::RenderUi() {
+@@ -3736,6 +3998,7 @@ void VulkanBackend::Present(const Surface& front) {
+     g_perf.swap += PerfMs(perf_swap);
+     if (show) shown_t_ = now;
+     if (show) DrawFrame(shown ? shown->img : nullptr, index);
++    ui_drawn_ = false;
+     Presenting p{f.acquired, show ? rendered_[index] : VK_NULL_HANDLE};
+     Submit(false, show ? &p : nullptr);
+     present_value_[presents_ % (kFrames + 1)].store(value_);
+@@ -3746,6 +4009,12 @@ void VulkanBackend::Present(const Surface& front) {
+     }
+ 
+     DeliverReports();
++    if (movie_frame_ && diag::Perf())
++        LOGR("Vulkan SFD frame %llu hash %016llx show %u input %016llx buffer %08x",
++             (unsigned long long)presents_, (unsigned long long)movie_last_.hash, unsigned(show),
++             (unsigned long long)movie_input_.hash, unsigned(movie_input_.key));
++    if (!movie_frame_) movie_last_ = movie_older_ = movie_input_ = {};
++    movie_frame_ = false;
+     presents_++;
+     presents_seen_.store(presents_);
+     frame_++;
+@@ -3766,7 +4035,9 @@ void VulkanBackend::ApplySettings() {
+     float want = app::RenderScale(guest_h_);
+     uint32_t msaa = app::Get().msaa;
+     bool remake = hooks_ && hooks_->Settings();
+-    if (std::fabs(want - scale_) <= 1e-4f && msaa == msaa_set_ && !remake) return;
++    float aspect = app::FrameAspect();
++    if (std::fabs(want - scale_) <= 1e-4f && msaa == msaa_set_ && aspect == screen_aspect_ && !remake) return;
++    screen_aspect_ = aspect;
+     ReleaseTargets();
+     scale_ = want;
+     if (msaa != msaa_set_) msaa_ = Samples(msaa);
+diff --git a/runtime/kernel/files.cpp b/runtime/kernel/files.cpp
+index 4b54cdd..ce51826 100644
+--- a/runtime/kernel/files.cpp
++++ b/runtime/kernel/files.cpp
+@@ -2,6 +2,7 @@
+ #include <cctype>
+ #include <chrono>
+ #include <cstdio>
++#include <cstdlib>
+ #include <filesystem>
+ #include <fstream>
+ #include <map>
+@@ -233,6 +234,13 @@ struct Target {
+ 
+ Target Resolve(const std::string& xbox_path, uint32_t root_handle) {
+     std::string p = Normalize(xbox_path);
++    if (Upper(p).ends_with(".SFD")) {
++        LOGR_FIRST(30, "movie: %s", p.c_str());
++        const auto movie = Upper(p);
++        if (std::getenv("PON_SKIP_INTRO") &&
++            (movie.ends_with("\\THX_LOGO.SFD") || movie.ends_with("\\ATARI.SFD") ||
++             movie.ends_with("\\WB_LOGO.SFD") || movie.ends_with("\\SHINY.SFD"))) return {};
++    }
+     if (root_handle) {
+         if (auto f = FileFromHandle(root_handle)) p = Normalize(f->xbox + "\\" + p);
+     }
+@@ -268,6 +276,15 @@ Target Resolve(const std::string& xbox_path, uint32_t root_handle) {
+     // no Xbox name holds ':', and fs::path would take "D:" as a host drive
+     for (auto& part : parts)
+         if (part.find(':') != std::string::npos) return {};
++    if (best->first == kCdRom && parts.size()==1 && Upper(parts.front())=="WAD1.DFU" &&
++        !std::getenv("PON_ENGLISH")) {
++        std::error_code ec;
++        auto ru = best->second / "wad1.ru.dfu";
++        if (fs::is_regular_file(ru,ec)) {
++            LOGR_FIRST(1,"Path of Neo: Russian text pack");
++            return {ru.string()};
++        }
++    }
+     if (best->first == kCdRom)
+         if (const Disc* disc = MountedDisc()) return {{}, true, disc->Find(parts)};
+     return {MatchCase(best->second, parts).string()};
+diff --git a/runtime/xdk/d3d8.cpp b/runtime/xdk/d3d8.cpp
+index f9f57fe..0e5b4b9 100644
+--- a/runtime/xdk/d3d8.cpp
++++ b/runtime/xdk/d3d8.cpp
+@@ -963,12 +963,24 @@ static uint32_t SwapFrame() {
+     W32(g_buffers[0] + 4, data);
+     W32(g_buffers[0] + 8, lk);
+     g_state.rt = SurfaceOf(Dev(kDevRenderTarget));
++    g_state.zs = SurfaceOf(Dev(kDevDepth));
+     uint32_t n = Dev(kDevSwapCount) + 1;
+     SetDev(kDevSwapCount, n);
+     return n;
+ }
+ 
+-HLE_STDCALL(D3DDevice_Swap, 1) { return SwapFrame(); }
++HLE_STDCALL(D3DDevice_Swap, 1) {
++    // Path of Neo composites its offscreen scene between START and FINISH.
++    // Keep the guest render target intact. SwapFrame restores it after present.
++    if (a[0] == 2) {
++        std::lock_guard<std::recursive_mutex> lock(g_lock);
++        Walk(Dev(kDevPush));
++        g_state.rt = SurfaceOf(g_buffers[1]);
++        g_state.zs = {};
++        return Dev(kDevSwapCount);
++    }
++    return SwapFrame();
++}
+ // XDK 3911: (source, dest, window, dirty), all ignored as on the console
+ HLE_STDCALL(D3DDevice_Present, 4) {
+     SwapFrame();
+@@ -1697,10 +1709,31 @@ HLE_STDCALL(D3DDevice_DrawVertices, 3) {
+     return 0;
+ }
+ 
++// Path of Neo: the virtual camera is behind the mirror wall. The wall
++// covers the whole reflection without the Xbox clipping behaviour. Match
++// that strip and its wallpaper, never the main view or other room geometry.
++static bool MirrorWall(const gpu::State& s, uint32_t prim, uint32_t count) {
++    if (prim != 6 || count != 7 || !s.zs.header || !s.textures[0]) return false;
++    uint32_t w, h;
++    gpu::SurfaceSize(s.rt, w, h);
++    if (w != 512 || h != 256) return false;
++    gpu::TextureDesc tex;
++    if (!gpu::Describe(s.textures[0], tex) || tex.format != 0xC || tex.width != 512 ||
++        tex.height != 256 || tex.levels != 8 || !tex.data) return false;
++    const auto* bytes = static_cast<const uint8_t*>(HostPtr(tex.data));
++    uint32_t hash = 2166136261u;
++    for (unsigned i = 0; i < 64; ++i) hash = (hash ^ bytes[i]) * 16777619u;
++    return hash == 0x16FAF18Fu;
++}
++
+ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
+     std::lock_guard<std::recursive_mutex> lock(g_lock);
+     Walk(Dev(kDevPush));
+     SyncDeferred();
++    if (MirrorWall(g_state, a[0], a[1])) {
++        LOGR_FIRST(1, "Path of Neo: clipped wallpaper from mirror pass");
++        return 0;
++    }
+     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
+     InputDraw input;
+     HookedDraw draw;
+@@ -1760,7 +1793,9 @@ void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride
+     if (gpu::g_render_hooks) vertices = edited.data();
+     auto stream = g_state.streams[0];
+     g_state.streams[0] = {UpVertices(vertices, used * stride), stride};
++
+     g_backend->Draw(g_state, prim, 0, count, reinterpret_cast<const uint8_t*>(indices));
++
+     g_state.streams[0] = stream;
+ }
+ 

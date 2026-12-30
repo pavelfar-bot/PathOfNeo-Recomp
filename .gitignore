@@ -1,0 +1,49 @@
+# build
+/out/
+/build/
+*.zip
+*.pdb
+*.exe
+*.obj
+*.o
+
+# recompiled code, derived from the game
+/generated/
+
+# user's own game files
+/assets/
+/The Matrix - Path of Neo/
+
+# runtime files
+settings.toml
+/logs/
+/hdd/
+/CrashDumps/
+
+# editors
+.vs/
+.vscode/
+.idea/
+
+# Local temporary folder
+.local
+/sdk/
+/*.iso
+/tools/
+
+*.dll
+*.dfu
+*.xbe
+*.lib
+*.iso
+*.xiso
+*.log
+*.sfd
+*.pdb
+*_built.txt
+/compiler/
+/shadercache/
+/localization/*.json
+__pycache__/
+.env
+
